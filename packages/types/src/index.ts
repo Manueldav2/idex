@@ -139,8 +139,16 @@ export type IpcChannel = (typeof IPC)[keyof typeof IPC];
  * ────────────────────────────────────────────────────────────── */
 
 export interface CardMedia {
-  kind: "image" | "video";
+  kind: "image" | "video" | "gif";
+  /**
+   * For images: the image URL. For video/gif: the playable source
+   * (mp4 or HLS .m3u8 — WebKit plays both natively in <video>). May be
+   * empty for a video we only have a poster for, in which case the card
+   * renders the poster with a play affordance.
+   */
   url: string;
+  /** Poster/thumbnail frame for video/gif (and optional preview for images). */
+  poster?: string;
   alt?: string;
   width?: number;
   height?: number;
@@ -166,6 +174,21 @@ export interface CardFallback {
   createdAt: string;
 }
 
+/**
+ * Real engagement numbers when the source returns them. Card.tsx uses
+ * these to render the action bar — replies / retweets / likes / views —
+ * with the actual values rather than derived guesses. Sources that don't
+ * expose all of them (HN gives points; Reddit gives score + comments;
+ * Bluesky gives like/repost/reply but no view) leave the unknown fields
+ * undefined, and the renderer hides the number while keeping the icon.
+ */
+export interface CardMetrics {
+  likes?: number;
+  retweets?: number;
+  replies?: number;
+  views?: number;
+}
+
 export interface Card {
   id: string;
   source: "twitter" | "starter" | "ad" | "hackernews" | "reddit" | "bluesky" | "x";
@@ -179,6 +202,10 @@ export interface Card {
   /** ms epoch */
   fetchedAt: number;
   isAd?: boolean;
+  /** Real engagement counts from the source. Optional per-field. */
+  metrics?: CardMetrics;
+  /** Verified badge — populated from Twitter user.verified when present. */
+  verified?: boolean;
 }
 
 /* ────────────────────────────────────────── *

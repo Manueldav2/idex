@@ -1,4 +1,9 @@
-import type { Card } from "@idex/types";
+import type { Card, CardMedia } from "@idex/types";
+
+interface RedditVideo {
+  fallback_url?: string;
+  hls_url?: string;
+}
 
 interface RedditChild {
   data: {
@@ -13,10 +18,47 @@ interface RedditChild {
     num_comments: number;
     created_utc: number;
     thumbnail?: string;
+    is_video?: boolean;
+    media?: { reddit_video?: RedditVideo };
+    secure_media?: { reddit_video?: RedditVideo };
     preview?: {
       images?: Array<{ source?: { url?: string } }>;
+      reddit_video_preview?: RedditVideo;
     };
   };
+}
+
+/** Decode Reddit's HTML-escaped media URLs. */
+function unesc(url?: string): string | undefined {
+  return url?.replace(/&amp;/g, "&");
+}
+
+/**
+ * Reddit posts carry real media too — hosted video, gifs (served as mp4),
+ * and images. Pull whatever's there so the feed isn't all text.
+ */
+function extractRedditMedia(d: RedditChild["data"]): CardMedia[] {
+  const poster = unesc(d.preview?.images?.[0]?.source?.url);
+
+  // Hosted reddit video — prefer HLS (has audio, WebKit-native) over the
+  // video-only fallback mp4.
+  const rv = d.media?.reddit_video ?? d.secure_media?.reddit_video;
+  const videoUrl = unesc(rv?.hls_url) ?? unesc(rv?.fallback_url);
+  if (videoUrl) return [{ kind: "video", url: videoUrl, poster }];
+
+  // Animated gif — Reddit serves these as a silent mp4 preview.
+  const gif = unesc(d.preview?.reddit_video_preview?.fallback_url);
+  if (gif) return [{ kind: "gif", url: gif, poster }];
+
+  // Direct image link.
+  const dest = d.url_overridden_by_dest;
+  if (dest && /\.(jpe?g|png|webp|gif)(\?|$)/i.test(dest)) {
+    return [{ kind: "image", url: dest }];
+  }
+
+  // Preview image as a last resort.
+  if (poster) return [{ kind: "image", url: poster }];
+  return [];
 }
 
 interface RedditResp {
@@ -49,8 +91,17 @@ export async function searchReddit(query: string, count = 6): Promise<Card[]> {
   }
 }
 
+/**
+ * Build the avatar URL for a Reddit poster. Asks unavatar.io to try
+ * GitHub first (dev usernames travel between Reddit and GitHub) with a
+ * DiceBear identicon fallback when there's no GitHub profile.
+ */
+function avatarUrlFor(author: string): string {
+  const identicon = `https://api.dicebear.com/9.x/identicon/svg?seed=${encodeURIComponent(author)}&backgroundColor=2f3336,3D7BFF,A78BFA`;
+  return `https://unavatar.io/github/${encodeURIComponent(author)}?fallback=${encodeURIComponent(identicon)}`;
+}
+
 function redditToCard(d: RedditChild["data"], query: string): Card {
-  const imgSource = d.preview?.images?.[0]?.source?.url?.replace(/&amp;/g, "&");
   return {
     id: `rd-${d.id}`,
     source: "reddit",
@@ -58,27 +109,31 @@ function redditToCard(d: RedditChild["data"], query: string): Card {
     oembed: null,
     fallback: {
       text: d.title,
-      media: imgSource
-        ? [{ kind: "image", url: imgSource }]
-        : [],
+      media: extractRedditMedia(d),
       author: {
         name: d.author,
         // X-style handle (just username). Subreddit + score used to
         // render here but broke the "identical to X" feel; rank is
         // still driven by `score` below.
         handle: d.author,
-        // DiceBear "identicon" — deterministic geometric avatar from the
-        // username seed. Not a real face, but an image that varies per
-        // user instead of the default colored-letter circle that was
-        // making the feed read as fake.
-        // Neutral palette so Reddit cards read like X handles, not
-        // "orange = Reddit" branding. Same seed → same avatar.
-        avatarUrl: `https://api.dicebear.com/9.x/identicon/svg?seed=${encodeURIComponent(d.author)}&backgroundColor=2f3336,3D7BFF,A78BFA`,
+        // unavatar.io tries GitHub first — many Reddit r/programming
+        // posters share their GitHub username, so a real face shows up
+        // when it can. When the handle has no GitHub profile, unavatar
+        // serves the URL-encoded DiceBear identicon — neutral palette so
+        // Reddit cards read like X handles, not "orange = Reddit".
+        avatarUrl: avatarUrlFor(d.author),
       },
       createdAt: new Date(d.created_utc * 1000).toISOString(),
     },
     relevanceReason: `Reddit r/${d.subreddit} on "${query}"`,
     score: Math.min(1, 0.3 + d.score / 1000),
     fetchedAt: Date.now(),
+    metrics: {
+      // Reddit upvote score maps to likes; num_comments to replies. No
+      // retweet or impression equivalent — left undefined so the action
+      // bar hides the number but keeps the icon.
+      likes: d.score,
+      replies: d.num_comments,
+    },
   };
 }

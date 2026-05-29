@@ -551,11 +551,14 @@ export async function curateLive(
     }
   }
 
-  // Starter feed always contributes as a backstop — ranked low so live hits
-  // push it to the bottom of the feed.
+  // Starter feed contributes as real-tweet-shaped depth. When live X/
+  // Bluesky results are sparse (niche queries, no X token), these
+  // hand-authored cards keep the timeline feeling like X rather than
+  // collapsing onto HN. They're ranked by source weight, not dumped at
+  // the bottom, so pull a healthy batch.
   const fallback = getStarterCards({
     topics: [...plan.directTopics, ...plan.adjacentTopics],
-    count: 10,
+    count: 30,
   });
 
   // Agent-driven query planner (natural-phrase X queries, intent-vector
@@ -679,34 +682,51 @@ export async function curateLive(
     return true;
   });
 
-  // Light source-balancing: interleave sources so the feed doesn't look
-  // like 20 tweets followed by 20 HN items.
-  const bySrc = new Map<Card["source"], Card[]>();
-  for (const c of liveUnique) {
-    const bucket = bySrc.get(c.source) ?? [];
-    bucket.push(c);
-    bySrc.set(c.source, bucket);
-  }
-  for (const bucket of bySrc.values()) bucket.sort((a, b) => b.score - a.score);
-  const buckets = Array.from(bySrc.values());
-  const interleaved: Card[] = [];
-  let idx = 0;
-  while (interleaved.length < liveUnique.length) {
-    let anyTaken = false;
-    for (const b of buckets) {
-      const c = b[idx];
-      if (c) {
-        interleaved.push(c);
-        anyTaken = true;
-      }
-    }
-    if (!anyTaken) break;
-    idx += 1;
-  }
+  // Rank for the X feel, don't just interleave evenly. The feed used to be
+  // ~80% Hacker News rendered as fake tweets (Ask HN / Show HN with absurd
+  // timestamps) because HN returns the most hits. Three levers fix that:
+  //   1. Source weight — real X-shaped social posts (x, bluesky) rank above
+  //      link aggregators (reddit), which rank above HN text. Starter cards
+  //      are hand-authored real-tweet-shaped content, so they outrank HN too.
+  //   2. Media weight — X is a visual medium; posts with video/images float
+  //      up so the timeline isn't a wall of text.
+  //   3. A hard cap on HN so it can NEVER dominate again.
+  const SOURCE_WEIGHT: Record<Card["source"], number> = {
+    x: 0.6,
+    twitter: 0.45, // bluesky currently maps to twitter-style
+    bluesky: 0.45,
+    starter: 0.18,
+    reddit: 0.05,
+    hackernews: -0.25,
+    ad: 0,
+  };
+  const mediaWeight = (c: Card): number => {
+    const ms = c.fallback?.media ?? [];
+    if (ms.some((m) => m.kind === "video" || m.kind === "gif")) return 0.4;
+    if (ms.some((m) => m.kind === "image")) return 0.25;
+    return 0;
+  };
+  const rankOf = (c: Card): number =>
+    c.score + (SOURCE_WEIGHT[c.source] ?? 0) + mediaWeight(c);
 
-  // Final feed: interleaved live on top, starter cards as the tail so a
-  // user who scrolls to the bottom still has something.
-  const combined = filterBrandCollisions([...interleaved, ...fallback]).slice(0, limit);
+  // Starter cards join the ranking pool (not just a tail) so they intermix
+  // as X-like content when live X/Bluesky results are sparse, instead of a
+  // wall of HN with starters dumped at the bottom.
+  const ranked = filterBrandCollisions([...liveUnique, ...fallback]).sort(
+    (a, b) => rankOf(b) - rankOf(a),
+  );
+
+  // Hard HN cap: at most ~12% of the feed (min 3). Applied after the sort
+  // so the HN items we keep are the highest-ranked ones.
+  const HN_CAP = Math.max(3, Math.ceil(limit * 0.12));
+  let hnCount = 0;
+  const balanced = ranked.filter((c) => {
+    if (c.source !== "hackernews") return true;
+    hnCount += 1;
+    return hnCount <= HN_CAP;
+  });
+
+  const combined = balanced.slice(0, limit);
 
   return {
     plan,

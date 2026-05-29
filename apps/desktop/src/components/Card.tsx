@@ -1,4 +1,5 @@
-import type { Card as CardType } from "@idex/types";
+import type { Card as CardType, CardMedia } from "@idex/types";
+import { Play } from "lucide-react";
 import {
   BarChart2,
   Bookmark,
@@ -70,15 +71,28 @@ export function Card({
     );
   }
 
-  // Realistic-looking engagement counts derived from the curator score.
-  const likes = Math.floor(card.score * 420) + 12;
-  const retweets = Math.floor(likes / 4);
-  const replies = Math.floor(likes / 11);
-  const views = likes * 18;
+  // Prefer real engagement from the source (X/Composio/Bluesky/HN/Reddit).
+  // Only the starter feed has no real numbers; for those we derive from
+  // the curator score so the cards don't read as empty stubs. Other
+  // sources show real metrics when known and hide the number when not —
+  // the action icons stay visible so the chrome stays consistent.
+  const m = card.metrics;
+  const isStarter = card.source === "starter";
+  const fallbackLikes = Math.floor(card.score * 420) + 12;
+  const likes =
+    m?.likes ?? (isStarter ? fallbackLikes : undefined);
+  const retweets =
+    m?.retweets ?? (isStarter ? Math.floor(fallbackLikes / 4) : undefined);
+  const replies =
+    m?.replies ?? (isStarter ? Math.floor(fallbackLikes / 11) : undefined);
+  const views =
+    m?.views ?? (isStarter ? fallbackLikes * 18 : undefined);
 
-  // Some "verified" heuristic — treat twitter-source cards as verified so
-  // the blue check appears in-context. Starter/HN/Reddit get nothing.
-  const verified = card.source === "twitter" || card.source === "x";
+  // Trust the source's verified flag when present; fall back to a
+  // source-type heuristic for cards that don't carry one (starter feed,
+  // older fixtures).
+  const verified =
+    card.verified ?? (card.source === "twitter" || card.source === "x");
 
   const displayName = fb?.author?.name ?? "Unknown";
   const handle = fb?.author?.handle?.replace(/^@/, "") ?? "anon";
@@ -184,22 +198,8 @@ export function Card({
             </p>
           )}
 
-          {/* Row 3 — media */}
-          {fb?.media && fb.media.length > 0 && fb.media[0]!.kind === "image" && (
-            <div
-              className="mt-3 rounded-2xl overflow-hidden"
-              style={{ border: `1px solid ${X.divider}` }}
-            >
-              <img
-                src={fb.media[0]!.url}
-                alt={fb.media[0]!.alt ?? ""}
-                className="w-full object-cover"
-                style={{ maxHeight: "510px" }}
-                loading="lazy"
-                draggable={false}
-              />
-            </div>
-          )}
+          {/* Row 3 — media (images, image grids, video/gif) */}
+          {fb?.media && fb.media.length > 0 && <MediaBlock media={fb.media} />}
 
           {/* Row 4 — action bar */}
           <div className="mt-3 flex items-center justify-between max-w-[425px] -ml-2">
@@ -317,6 +317,116 @@ function OEmbedCard({
   );
 }
 
+/**
+ * Renders a card's media the way X does: a single rounded image, a 2-4
+ * image grid, or an inline-playing video/gif. WebKit (the Electron/Tauri
+ * webview on macOS) plays both mp4 and HLS (.m3u8) natively in <video>,
+ * so Bluesky/X clips play without any extra player library.
+ */
+function MediaBlock({ media }: { media: CardMedia[] }) {
+  const video = media.find((m) => m.kind === "video" || m.kind === "gif");
+  if (video && (video.url || video.poster)) return <VideoMedia media={video} />;
+
+  const images = media.filter((m) => m.kind === "image" && m.url);
+  if (images.length === 0) return null;
+
+  if (images.length === 1) {
+    return (
+      <div
+        className="mt-3 rounded-2xl overflow-hidden"
+        style={{ border: `1px solid ${X.divider}` }}
+      >
+        <img
+          src={images[0]!.url}
+          alt={images[0]!.alt ?? ""}
+          className="w-full object-cover"
+          style={{ maxHeight: "510px" }}
+          loading="lazy"
+          draggable={false}
+        />
+      </div>
+    );
+  }
+
+  const shown = images.slice(0, 4);
+  return (
+    <div
+      className="mt-3 rounded-2xl overflow-hidden grid gap-[2px]"
+      style={{
+        border: `1px solid ${X.divider}`,
+        gridTemplateColumns: "1fr 1fr",
+      }}
+    >
+      {shown.map((m, i) => (
+        <img
+          key={i}
+          src={m.url}
+          alt={m.alt ?? ""}
+          // 3-image layout: first image spans the full left column height.
+          className="w-full h-full object-cover"
+          style={{
+            aspectRatio: "16 / 11",
+            maxHeight: "260px",
+            gridRow: shown.length === 3 && i === 0 ? "span 2" : undefined,
+          }}
+          loading="lazy"
+          draggable={false}
+        />
+      ))}
+    </div>
+  );
+}
+
+function VideoMedia({ media }: { media: CardMedia }) {
+  const hasSrc = Boolean(media.url);
+  const isGif = media.kind === "gif";
+  return (
+    <div
+      className="mt-3 relative rounded-2xl overflow-hidden bg-black"
+      style={{ border: `1px solid ${X.divider}` }}
+      onClick={(e) => e.stopPropagation()}
+    >
+      {hasSrc ? (
+        <video
+          src={media.url}
+          poster={media.poster}
+          className="w-full object-contain bg-black"
+          style={{ maxHeight: "510px" }}
+          controls={!isGif}
+          muted
+          loop={isGif}
+          autoPlay={isGif}
+          playsInline
+          preload="metadata"
+        />
+      ) : (
+        // Poster-only (e.g. X v2 doesn't return the mp4 variant): show the
+        // thumbnail with a play affordance so the card still reads as video.
+        <>
+          <img
+            src={media.poster}
+            alt={media.alt ?? ""}
+            className="w-full object-cover"
+            style={{ maxHeight: "510px" }}
+            loading="lazy"
+            draggable={false}
+          />
+          <span className="absolute inset-0 flex items-center justify-center pointer-events-none">
+            <span className="flex items-center justify-center size-14 rounded-full bg-black/55 backdrop-blur-sm">
+              <Play className="size-7 text-white" fill="currentColor" strokeWidth={0} />
+            </span>
+          </span>
+        </>
+      )}
+      {isGif && hasSrc && (
+        <span className="absolute bottom-2 left-2 text-[11px] font-bold px-1.5 py-0.5 rounded bg-black/70 text-white select-none">
+          GIF
+        </span>
+      )}
+    </div>
+  );
+}
+
 /** Inline verified check — small blue twitter-style badge. */
 function VerifiedCheck() {
   return (
@@ -387,10 +497,20 @@ function formatCount(n: number): string {
 function timeAgo(iso: string): string {
   const then = new Date(iso).getTime();
   if (isNaN(then)) return "now";
-  const sec = Math.max(0, Math.floor((Date.now() - then) / 1000));
+  const now = Date.now();
+  const sec = Math.max(0, Math.floor((now - then) / 1000));
   if (sec < 60) return `${sec}s`;
   if (sec < 3600) return `${Math.floor(sec / 60)}m`;
   if (sec < 86400) return `${Math.floor(sec / 3600)}h`;
   if (sec < 604800) return `${Math.floor(sec / 86400)}d`;
-  return `${Math.floor(sec / 604800)}w`;
+  // Past a week, X shows the actual date — never "669w". Same-year drops
+  // the year, matching x.com exactly ("May 12" / "Mar 4, 2024").
+  const d = new Date(then);
+  const sameYear = d.getFullYear() === new Date(now).getFullYear();
+  return d.toLocaleDateString(
+    "en-US",
+    sameYear
+      ? { month: "short", day: "numeric" }
+      : { month: "short", day: "numeric", year: "numeric" },
+  );
 }

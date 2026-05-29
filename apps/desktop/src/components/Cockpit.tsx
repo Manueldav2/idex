@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { useAgent } from "@/store/agent";
 import { useSettings } from "@/store/settings";
@@ -61,8 +61,19 @@ export function Cockpit() {
 
   // Spawn a first session on mount if none exists. IDEX hosts the
   // agent terminal inline — same model as Cursor's integrated terminal.
+  //
+  // The guard MUST be synchronous: createSession is async (it spawns a
+  // PTY over IPC), so `order.length` doesn't update until it resolves. In
+  // React StrictMode (dev) the mount effect runs twice, and a second
+  // popular trigger (selectedAgent settling) can re-fire it — both
+  // invocations would see order.length === 0 and each spawn a session,
+  // which is why the app opened with TWO tabs. A ref flips synchronously
+  // on the first call so the duplicate can never get through.
+  const didSpawnInitialRef = useRef(false);
   useEffect(() => {
+    if (didSpawnInitialRef.current) return;
     if (order.length === 0) {
+      didSpawnInitialRef.current = true;
       void createSession({ agentId: config.selectedAgent });
     }
   }, [config.selectedAgent, createSession, order.length]);

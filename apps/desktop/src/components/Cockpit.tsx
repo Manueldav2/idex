@@ -9,6 +9,7 @@ import { useEditorUI } from "@/store/editor-ui";
 import { wireProjectsToSettings } from "@/store/projects";
 import { SessionTabs } from "./SessionTabs";
 import { SessionView } from "./SessionView";
+import { ChatView } from "./ChatView";
 import { FeedPane } from "./FeedPane";
 import { IdexLogo } from "./IdexLogo";
 import { EditorMode } from "./editor/EditorMode";
@@ -361,7 +362,11 @@ export function Cockpit() {
                     return agentSessions.map((id) => {
                       const sd = sessions[id];
                       if (!sd) return null;
-                      return (
+                      // Chat (headless) sessions render the message UI;
+                      // legacy terminal sessions keep the xterm host.
+                      return sd.session.mode === "chat" ? (
+                        <ChatView key={id} data={sd} active={id === activeId} />
+                      ) : (
                         <SessionView
                           key={id}
                           data={sd}

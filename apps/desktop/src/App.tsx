@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import { useSettings } from "./store/settings";
 import { useAgent } from "./store/agent";
+import { useChat } from "./store/chat";
 import { useFeed } from "./store/feed";
 import { useAutopilot } from "./store/autopilot";
 import { Setup } from "./components/Setup";
@@ -15,10 +16,12 @@ export default function App() {
 
   useEffect(() => {
     const offAgent = useAgent.getState().bindStreams();
+    const offChat = useChat.getState().bind();
     const offFeed = useFeed.getState().bindToAgent();
     const offAutopilot = useAutopilot.getState().bindToAgent();
     return () => {
       offAgent();
+      offChat();
       offFeed();
       offAutopilot();
     };

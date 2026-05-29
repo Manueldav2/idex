@@ -11,6 +11,9 @@
  */
 
 import type {
+  AgentChatDone,
+  AgentChatLine,
+  AgentChatSendArgs,
   AgentInput,
   AgentOutputChunk,
   AgentResize,
@@ -93,6 +96,34 @@ export async function installTauriBridge(): Promise<void> {
       },
       launchExternal: (opts: ExternalAgentLaunchOptions) =>
         invoke<ExternalAgentLaunchResult>("agent_launch_external", { opts }),
+      chatSend: (args: AgentChatSendArgs) =>
+        invoke<void>("agent_chat_send", { args }),
+      chatCancel: (sessionId: string) =>
+        invoke<void>("agent_chat_cancel", { sessionId }),
+      onChat(cb) {
+        let unsub: (() => void) | null = null;
+        void listen<AgentChatLine>("agent:chat", (event) => cb(event.payload)).then(
+          (off) => {
+            unsub = off;
+          },
+        );
+        return () => {
+          unsub?.();
+          unsub = null;
+        };
+      },
+      onChatDone(cb) {
+        let unsub: (() => void) | null = null;
+        void listen<AgentChatDone>("agent:chat:done", (event) => cb(event.payload)).then(
+          (off) => {
+            unsub = off;
+          },
+        );
+        return () => {
+          unsub?.();
+          unsub = null;
+        };
+      },
     },
     openExternal: (url: string) => invoke<boolean>("open_external", { url }),
     workspace: {

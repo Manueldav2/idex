@@ -1,0 +1,334 @@
+import { create } from "zustand";
+import type { AgentId, ContextEvent } from "@idex/types";
+import { ipc } from "@/lib/ipc";
+import { useAgent } from "./agent";
+import { useFeed } from "./feed";
+
+/**
+ * Headless chat store. Consumes the raw Claude Code stream-json lines
+ * (emitted line-by-line from the Rust `agent_chat_send` command) and turns
+ * them into a renderable transcript: user messages, streaming assistant
+ * messages, and tool-call cards (Perplexity-style "reading / searching /
+ * running" with a result). No terminal emulator is involved.
+ *
+ * It also forwards the assistant text AND the tools Claude actually invoked
+ * into the agent store's ContextEvent stream, so the curator's feed is
+ * grounded in what the agent is genuinely doing — not just keywords.
+ */
+
+export type ChatItem =
+  | { kind: "user"; id: string; text: string; ts: number }
+  | { kind: "assistant"; id: string; text: string; ts: number; streaming: boolean }
+  | {
+      kind: "tool";
+      id: string;
+      toolId: string;
+      name: string;
+      detail: string;
+      input: Record<string, unknown>;
+      status: "running" | "done" | "error";
+      result?: string;
+      ts: number;
+    }
+  | { kind: "error"; id: string; text: string; ts: number };
+
+interface SessionChat {
+  items: ChatItem[];
+  /** Claude's own session id (from the init event), for --resume next turn. */
+  claudeSessionId: string | null;
+  /** The assistant item currently receiving streamed text deltas. */
+  liveAssistantId: string | null;
+}
+
+interface ChatStore {
+  bySession: Record<string, SessionChat>;
+  bind: () => () => void;
+  send: (sessionId: string, text: string) => Promise<void>;
+  cancel: (sessionId: string) => void;
+  ingestLine: (sessionId: string, line: string, isStderr: boolean) => void;
+  ingestDone: (sessionId: string) => void;
+  chatOf: (sessionId: string) => SessionChat;
+}
+
+const EMPTY: SessionChat = { items: [], claudeSessionId: null, liveAssistantId: null };
+
+let _idc = 0;
+const nid = (p: string): string => `${p}-${_idc++}`;
+
+/** Human-readable one-liner for a tool's input — also the curator signal. */
+function toolDetail(name: string, input: Record<string, unknown>): string {
+  const str = (v: unknown) => (typeof v === "string" ? v : "");
+  switch (name) {
+    case "Read":
+    case "Edit":
+    case "Write":
+    case "NotebookEdit":
+      return str(input.file_path) || str(input.path) || str(input.notebook_path);
+    case "Bash":
+      return str(input.command);
+    case "Grep":
+    case "Glob":
+      return str(input.pattern);
+    case "WebSearch":
+      return str(input.query);
+    case "WebFetch":
+      return str(input.url);
+    case "Task":
+      return str(input.description) || str(input.prompt).slice(0, 80);
+    case "TodoWrite":
+      return "updating the plan";
+    default: {
+      try {
+        const j = JSON.stringify(input);
+        return j.length > 90 ? `${j.slice(0, 90)}…` : j;
+      } catch {
+        return "";
+      }
+    }
+  }
+}
+
+function resultText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((c) =>
+        c && typeof c === "object" && "text" in c
+          ? String((c as { text?: unknown }).text ?? "")
+          : "",
+      )
+      .join("");
+  }
+  return "";
+}
+
+export const useChat = create<ChatStore>((set, get) => ({
+  bySession: {},
+
+  bind() {
+    const offChat = ipc().agent.onChat((evt) => {
+      get().ingestLine(evt.sessionId, evt.line, evt.stderr);
+    });
+    const offDone = ipc().agent.onChatDone((evt) => {
+      get().ingestDone(evt.sessionId);
+    });
+    return () => {
+      offChat();
+      offDone();
+    };
+  },
+
+  chatOf(sessionId) {
+    return get().bySession[sessionId] ?? EMPTY;
+  },
+
+  async send(sessionId, text) {
+    const t = text.trim();
+    if (!t) return;
+    const sd = useAgent.getState().sessions[sessionId];
+    if (!sd) return;
+    const cur = get().bySession[sessionId] ?? { ...EMPTY };
+
+    set((s) => ({
+      bySession: {
+        ...s.bySession,
+        [sessionId]: {
+          ...cur,
+          items: [...cur.items, { kind: "user", id: nid("u"), text: t, ts: Date.now() }],
+          liveAssistantId: null,
+        },
+      },
+    }));
+
+    // Feed the curator + run the core IDEX loop (expand feed, curate).
+    useAgent.getState().pushUserEvent(sessionId, t);
+    useAgent.getState().setActive(sessionId);
+    useAgent.setState((s) => {
+      const ex = s.sessions[sessionId];
+      if (!ex) return s;
+      return {
+        sessions: {
+          ...s.sessions,
+          [sessionId]: { ...ex, session: { ...ex.session, state: "generating" }, lastError: null },
+        },
+      };
+    });
+    useFeed.getState().setState("expanded");
+    useFeed.getState().refresh(sessionId);
+
+    try {
+      await ipc().agent.chatSend({
+        sessionId,
+        agentId: sd.session.agentId as AgentId,
+        cwd: sd.session.cwd || undefined,
+        resumeId: cur.claudeSessionId || undefined,
+        text: t,
+      });
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      set((s) => {
+        const c = s.bySession[sessionId] ?? { ...EMPTY };
+        return {
+          bySession: {
+            ...s.bySession,
+            [sessionId]: {
+              ...c,
+              items: [...c.items, { kind: "error", id: nid("e"), text: msg, ts: Date.now() }],
+            },
+          },
+        };
+      });
+    }
+  },
+
+  cancel(sessionId) {
+    void ipc().agent.chatCancel(sessionId).catch(() => {});
+    const cur = get().bySession[sessionId];
+    if (cur?.liveAssistantId) {
+      set((s) => ({
+        bySession: {
+          ...s.bySession,
+          [sessionId]: {
+            ...cur,
+            items: cur.items.map((it) =>
+              it.id === cur.liveAssistantId && it.kind === "assistant"
+                ? { ...it, streaming: false }
+                : it,
+            ),
+            liveAssistantId: null,
+          },
+        },
+      }));
+    }
+  },
+
+  ingestLine(sessionId, line, isStderr) {
+    if (isStderr) return; // stderr is mostly progress/warnings; ignore
+    let evt: Record<string, unknown>;
+    try {
+      evt = JSON.parse(line);
+    } catch {
+      return;
+    }
+
+    const cur = get().bySession[sessionId] ?? { ...EMPTY };
+    let items = [...cur.items];
+    let claudeSessionId = cur.claudeSessionId;
+    let liveAssistantId = cur.liveAssistantId;
+    const ctx: ContextEvent[] = [];
+
+    const patch = (id: string, p: Partial<ChatItem>) => {
+      items = items.map((it) => (it.id === id ? ({ ...it, ...p } as ChatItem) : it));
+    };
+
+    const type = evt.type as string;
+
+    if (type === "system" && (evt as { subtype?: string }).subtype === "init") {
+      const sid = (evt as { session_id?: string }).session_id;
+      if (typeof sid === "string") claudeSessionId = sid;
+    } else if (type === "stream_event") {
+      const e = (evt as { event?: Record<string, unknown> }).event;
+      const et = e?.type as string | undefined;
+      if (et === "message_start") {
+        const id = nid("a");
+        items = [...items, { kind: "assistant", id, text: "", ts: Date.now(), streaming: true }];
+        liveAssistantId = id;
+      } else if (et === "content_block_delta") {
+        const delta = (e as { delta?: { type?: string; text?: string } }).delta;
+        if (delta?.type === "text_delta" && typeof delta.text === "string") {
+          if (liveAssistantId) {
+            const it = items.find((x) => x.id === liveAssistantId);
+            if (it && it.kind === "assistant") patch(liveAssistantId, { text: it.text + delta.text });
+          } else {
+            const id = nid("a");
+            items = [...items, { kind: "assistant", id, text: delta.text, ts: Date.now(), streaming: true }];
+            liveAssistantId = id;
+          }
+        }
+      } else if (et === "message_stop") {
+        if (liveAssistantId) patch(liveAssistantId, { streaming: false });
+      }
+    } else if (type === "assistant") {
+      const blocks = ((evt as { message?: { content?: unknown } }).message?.content ?? []) as Array<
+        Record<string, unknown>
+      >;
+      const textParts = blocks
+        .filter((b) => b.type === "text")
+        .map((b) => String(b.text ?? ""))
+        .join("");
+      if (textParts) {
+        if (liveAssistantId) {
+          patch(liveAssistantId, { text: textParts, streaming: false });
+        } else {
+          items = [...items, { kind: "assistant", id: nid("a"), text: textParts, ts: Date.now(), streaming: false }];
+        }
+        ctx.push({ kind: "agent_chunk", text: textParts, ts: Date.now() });
+      }
+      liveAssistantId = null;
+      for (const b of blocks) {
+        if (b.type === "tool_use") {
+          const name = String(b.name ?? "tool");
+          const input = (b.input ?? {}) as Record<string, unknown>;
+          const detail = toolDetail(name, input);
+          const toolId = String(b.id ?? nid("tid"));
+          if (!items.some((x) => x.kind === "tool" && x.toolId === toolId)) {
+            items = [
+              ...items,
+              { kind: "tool", id: nid("t"), toolId, name, detail, input, status: "running", ts: Date.now() },
+            ];
+          }
+          // Feed the curator what the agent is actually DOING. The tool
+          // detail (search query, fetched URL, file/component name, command)
+          // is high-signal context. Sent as agent_chunk so the existing
+          // curator consumes it with no changes; also recorded structurally
+          // as agent_tool for future weighting.
+          if (detail) {
+            ctx.push({ kind: "agent_chunk", text: detail, ts: Date.now() });
+            ctx.push({ kind: "agent_tool", tool: name, detail, ts: Date.now() });
+          }
+        }
+      }
+    } else if (type === "user") {
+      const blocks = ((evt as { message?: { content?: unknown } }).message?.content ?? []) as Array<
+        Record<string, unknown>
+      >;
+      for (const b of blocks) {
+        if (b.type === "tool_result") {
+          const tid = String(b.tool_use_id ?? "");
+          const it = items.find((x) => x.kind === "tool" && x.toolId === tid);
+          if (it) {
+            patch(it.id, {
+              status: b.is_error ? "error" : "done",
+              result: resultText(b.content),
+            });
+          }
+        }
+      }
+    } else if (type === "result") {
+      if (liveAssistantId) patch(liveAssistantId, { streaming: false });
+      liveAssistantId = null;
+    }
+
+    set((s) => ({
+      bySession: { ...s.bySession, [sessionId]: { items, claudeSessionId, liveAssistantId } },
+    }));
+    for (const ev of ctx) useAgent.getState().pushEvent(sessionId, ev);
+  },
+
+  ingestDone(sessionId) {
+    const cur = get().bySession[sessionId];
+    if (!cur) return;
+    set((s) => ({
+      bySession: {
+        ...s.bySession,
+        [sessionId]: {
+          ...cur,
+          liveAssistantId: null,
+          items: cur.items.map((it) =>
+            it.kind === "assistant" && it.streaming ? { ...it, streaming: false } : it,
+          ),
+        },
+      },
+    }));
+  },
+}));

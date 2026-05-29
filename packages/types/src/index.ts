@@ -23,6 +23,13 @@ export interface AgentSpawnOptions {
   label?: string;
 }
 
+/**
+ * How a session is surfaced. "terminal" = the legacy embedded xterm (PTY).
+ * "chat" = the headless stream-json renderer (messages + tool-call cards),
+ * which has no terminal emulator and therefore no rendering fragility.
+ */
+export type SessionMode = "terminal" | "chat";
+
 export interface Session {
   id: string;
   agentId: AgentId;
@@ -30,6 +37,8 @@ export interface Session {
   label: string;
   state: AgentState;
   createdAt: number;
+  /** Defaults to "terminal" for back-compat; chat sessions set "chat". */
+  mode?: SessionMode;
 }
 
 export interface AgentInput {
@@ -81,7 +90,42 @@ export type ContextEvent =
   | { kind: "user_input"; text: string; ts: number }
   | { kind: "agent_chunk"; text: string; ts: number }
   | { kind: "agent_done"; text: string; ts: number }
-  | { kind: "agent_error"; error: string; ts: number };
+  | { kind: "agent_error"; error: string; ts: number }
+  /**
+   * A tool the agent actually invoked — the strongest possible signal of
+   * what it's *doing* (files read, web searches, commands). `tool` is the
+   * tool name (Read/Bash/WebSearch/Grep/Edit…); `detail` summarises the
+   * input (path, query, command). The curator weights these heavily.
+   */
+  | { kind: "agent_tool"; tool: string; detail: string; ts: number };
+
+/* ────────────────────────────────────────────────────────────── *
+ * Headless chat streaming (stream-json) — raw line transport.     *
+ * The Rust side emits one event per NDJSON stdout line; the        *
+ * renderer parses Claude Code's stream-json into messages + tools. *
+ * ────────────────────────────────────────────────────────────── */
+
+export interface AgentChatSendArgs {
+  /** Logical (idex) session id — stable across turns. */
+  sessionId: string;
+  agentId: AgentId;
+  cwd?: string;
+  /** The agent's own session id from a prior turn, for --resume. */
+  resumeId?: string;
+  text: string;
+}
+
+export interface AgentChatLine {
+  sessionId: string;
+  /** One raw NDJSON line from the agent CLI's stdout (or stderr). */
+  line: string;
+  stderr: boolean;
+}
+
+export interface AgentChatDone {
+  sessionId: string;
+  code: number | null;
+}
 
 /**
  * IPC channel names. Keep these as a single source of truth

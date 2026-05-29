@@ -15,7 +15,8 @@ use parking_lot::Mutex;
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
+use std::process::{Command as StdCommand, Stdio};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter};
 use uuid::Uuid;
@@ -24,6 +25,11 @@ use uuid::Uuid;
 pub struct AgentRegistry {
     sessions: Mutex<HashMap<String, ActiveSession>>,
     app: Mutex<Option<AppHandle>>,
+    /// Running headless-chat child processes, keyed by the logical (idex)
+    /// session id, so a follow-up turn or a cancel can kill the in-flight
+    /// one. Chat mode spawns one short-lived `claude --print` process per
+    /// turn (resume carries context), unlike the long-lived PTY sessions.
+    chat_children: Mutex<HashMap<String, std::process::Child>>,
 }
 
 struct ActiveSession {
@@ -584,6 +590,209 @@ fn friendly_external_label(agent_id: &str, cwd: &str) -> String {
             .join("/"),
     );
     format!("{} · {}", display, short)
+}
+
+/* ────────────────────────────────────────────────────────────── *
+ * Headless chat mode (stream-json)                                 *
+ *                                                                  *
+ * Instead of rendering Claude Code's interactive TUI in an xterm   *
+ * (fragile: ghosting, reflow, resize tears), we run it headless:   *
+ *   claude -p "<text>" --output-format stream-json --verbose ...   *
+ * and pipe the newline-delimited JSON stdout straight to the       *
+ * renderer, which parses it into messages + tool-call cards. No    *
+ * terminal emulator, so there is nothing to ghost or reflow. The   *
+ * Rust side stays a dumb line pump — all parsing is in TS.         *
+ * ────────────────────────────────────────────────────────────── */
+
+#[derive(Deserialize)]
+pub struct ChatSendArgs {
+    /// Logical (idex) session id — stable across turns.
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+    #[serde(rename = "agentId")]
+    pub agent_id: String,
+    pub cwd: Option<String>,
+    /// The agent's own session id from a prior turn, for `--resume`.
+    #[serde(rename = "resumeId")]
+    pub resume_id: Option<String>,
+    pub text: String,
+}
+
+#[derive(Serialize, Clone)]
+struct ChatLine {
+    #[serde(rename = "sessionId")]
+    session_id: String,
+    line: String,
+    stderr: bool,
+}
+
+#[derive(Serialize, Clone)]
+struct ChatDone {
+    #[serde(rename = "sessionId")]
+    session_id: String,
+    code: Option<i32>,
+}
+
+/// Build the headless invocation. Chat mode currently targets Claude Code,
+/// the one CLI with a stable stream-json protocol; codex/freebuff fall back
+/// to the same flags and can be specialised here later.
+fn chat_command(_agent_id: &str, resume_id: Option<&str>, text: &str) -> (String, Vec<String>) {
+    let mut args = vec![
+        "-p".to_string(),
+        text.to_string(),
+        "--output-format".to_string(),
+        "stream-json".to_string(),
+        "--verbose".to_string(),
+        "--include-partial-messages".to_string(),
+        "--dangerously-skip-permissions".to_string(),
+    ];
+    if let Some(id) = resume_id {
+        if !id.is_empty() {
+            args.push("--resume".to_string());
+            args.push(id.to_string());
+        }
+    }
+    ("claude".to_string(), args)
+}
+
+#[tauri::command]
+pub async fn agent_chat_send(args: ChatSendArgs) -> Result<(), String> {
+    let cwd = args.cwd.filter(|s| !s.is_empty()).unwrap_or_else(home);
+    let (cmd, cmd_args) = chat_command(&args.agent_id, args.resume_id.as_deref(), &args.text);
+
+    // Kill any in-flight turn for this session before starting a new one.
+    if let Some(mut prev) = REG.chat_children.lock().remove(&args.session_id) {
+        let _ = prev.kill();
+    }
+
+    // Launch Services strips PATH for GUI apps, so `claude` isn't found
+    // without the same augmentation the PTY path uses.
+    let path_var = std::env::var("PATH").unwrap_or_default();
+    let augmented_path = format!("{}:{}", extra_paths().join(":"), path_var);
+
+    let mut child = match StdCommand::new(&cmd)
+        .args(&cmd_args)
+        .current_dir(&cwd)
+        .env("PATH", &augmented_path)
+        .env("FORCE_COLOR", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return Err(format!(
+                "Failed to spawn '{}': {}. Is it installed and on PATH?",
+                cmd, e
+            ));
+        }
+    };
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    if let Some(app) = REG.app.lock().clone() {
+        let _ = app.emit(
+            "agent:state",
+            StateEvent {
+                session_id: args.session_id.clone(),
+                state: "generating".to_string(),
+            },
+        );
+    }
+
+    REG.chat_children.lock().insert(args.session_id.clone(), child);
+
+    // stdout reader — pump each NDJSON line to the renderer.
+    let app_out = REG.app.lock().clone();
+    let sid_out = args.session_id.clone();
+    if let Some(out) = stdout {
+        std::thread::spawn(move || {
+            let reader = std::io::BufReader::new(out);
+            for line in reader.lines().map_while(Result::ok) {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                if let Some(app) = &app_out {
+                    let _ = app.emit(
+                        "agent:chat",
+                        ChatLine {
+                            session_id: sid_out.clone(),
+                            line,
+                            stderr: false,
+                        },
+                    );
+                }
+            }
+            // stdout closed → the turn finished. Reap the child OUTSIDE the
+            // lock (remove first, then wait) so a slow exit can't deadlock
+            // a concurrent send/cancel.
+            let child_opt = REG.chat_children.lock().remove(&sid_out);
+            let code = child_opt
+                .and_then(|mut c| c.wait().ok())
+                .and_then(|s| s.code());
+            if let Some(app) = &app_out {
+                let _ = app.emit(
+                    "agent:chat:done",
+                    ChatDone {
+                        session_id: sid_out.clone(),
+                        code,
+                    },
+                );
+                let _ = app.emit(
+                    "agent:state",
+                    StateEvent {
+                        session_id: sid_out.clone(),
+                        state: "done".to_string(),
+                    },
+                );
+            }
+        });
+    }
+
+    // stderr reader — surface launch/runtime errors as flagged chat lines.
+    let app_err = REG.app.lock().clone();
+    let sid_err = args.session_id.clone();
+    if let Some(err) = stderr {
+        std::thread::spawn(move || {
+            let reader = std::io::BufReader::new(err);
+            for line in reader.lines().map_while(Result::ok) {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                if let Some(app) = &app_err {
+                    let _ = app.emit(
+                        "agent:chat",
+                        ChatLine {
+                            session_id: sid_err.clone(),
+                            line,
+                            stderr: true,
+                        },
+                    );
+                }
+            }
+        });
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn agent_chat_cancel(session_id: String) -> Result<(), String> {
+    if let Some(mut child) = REG.chat_children.lock().remove(&session_id) {
+        let _ = child.kill();
+    }
+    if let Some(app) = REG.app.lock().clone() {
+        let _ = app.emit(
+            "agent:state",
+            StateEvent {
+                session_id,
+                state: "done".to_string(),
+            },
+        );
+    }
+    Ok(())
 }
 
 #[tauri::command]

@@ -18,7 +18,7 @@ import { useFeed } from "./feed";
 
 export type ChatItem =
   | { kind: "user"; id: string; text: string; ts: number }
-  | { kind: "assistant"; id: string; text: string; ts: number; streaming: boolean }
+  | { kind: "assistant"; id: string; text: string; ts: number; streaming: boolean; srcId?: string }
   | {
       kind: "tool";
       id: string;
@@ -34,10 +34,14 @@ export type ChatItem =
 
 interface SessionChat {
   items: ChatItem[];
-  /** Claude's own session id (from the init event), for --resume next turn. */
+  /** The agent's own session/thread id (Claude session_id or Codex
+   *  thread_id), passed back for --resume / `exec resume` next turn. */
   claudeSessionId: string | null;
   /** The assistant item currently receiving streamed text deltas. */
   liveAssistantId: string | null;
+  /** Codex turn counter — item ids ("item_0") repeat per turn, so we
+   *  namespace them by turn to avoid cross-turn collisions. */
+  codexTurn: number;
 }
 
 interface ChatStore {
@@ -53,7 +57,12 @@ interface ChatStore {
   chatOf: (sessionId: string) => SessionChat;
 }
 
-const EMPTY: SessionChat = { items: [], claudeSessionId: null, liveAssistantId: null };
+const EMPTY: SessionChat = {
+  items: [],
+  claudeSessionId: null,
+  liveAssistantId: null,
+  codexTurn: 0,
+};
 
 let _idc = 0;
 const nid = (p: string): string => `${p}-${_idc++}`;
@@ -88,6 +97,43 @@ function toolDetail(name: string, input: Record<string, unknown>): string {
         return "";
       }
     }
+  }
+}
+
+/** Map a Codex item to a tool-card {name, detail, result}. */
+function codexTool(
+  item: Record<string, unknown>,
+  itype: string,
+): { name: string; detail: string; result: string } {
+  const str = (v: unknown) => (typeof v === "string" ? v : "");
+  switch (itype) {
+    case "command_execution":
+      return { name: "Bash", detail: str(item.command), result: str(item.aggregated_output) };
+    case "file_change": {
+      const changes = Array.isArray(item.changes) ? (item.changes as Array<Record<string, unknown>>) : [];
+      const paths = changes.map((c) => str(c.path)).filter(Boolean).join(", ");
+      return { name: "Edit", detail: paths || "file changes", result: "" };
+    }
+    case "mcp_tool_call":
+      return {
+        name: str(item.tool) || str(item.server) || "MCP",
+        detail: safeJson(item.arguments ?? item.args ?? {}),
+        result: str(item.result),
+      };
+    case "web_search":
+      return { name: "WebSearch", detail: str(item.query), result: "" };
+    case "todo_list":
+      return { name: "TodoWrite", detail: "updating the plan", result: "" };
+    default:
+      return { name: itype || "tool", detail: safeJson(item).slice(0, 90), result: "" };
+  }
+}
+
+function safeJson(v: unknown): string {
+  try {
+    return JSON.stringify(v);
+  } catch {
+    return "";
   }
 }
 
@@ -219,6 +265,7 @@ export const useChat = create<ChatStore>((set, get) => ({
     let items = [...cur.items];
     let claudeSessionId = cur.claudeSessionId;
     let liveAssistantId = cur.liveAssistantId;
+    let codexTurn = cur.codexTurn;
     const ctx: ContextEvent[] = [];
 
     const patch = (id: string, p: Partial<ChatItem>) => {
@@ -227,7 +274,71 @@ export const useChat = create<ChatStore>((set, get) => ({
 
     const type = evt.type as string;
 
-    if (type === "system" && (evt as { subtype?: string }).subtype === "init") {
+    // ── Codex JSONL (codex exec --json): thread.* / turn.* / item.* ──
+    if (
+      type.startsWith("thread.") ||
+      type.startsWith("turn.") ||
+      type.startsWith("item.")
+    ) {
+      if (type === "thread.started") {
+        const tid = (evt as { thread_id?: string }).thread_id;
+        if (typeof tid === "string") claudeSessionId = tid;
+      } else if (type === "turn.started") {
+        codexTurn += 1;
+        liveAssistantId = null;
+      } else if (type === "turn.completed") {
+        if (liveAssistantId) patch(liveAssistantId, { streaming: false });
+        liveAssistantId = null;
+      } else {
+        // item.started | item.updated | item.completed
+        const item = (evt as { item?: Record<string, unknown> }).item ?? {};
+        const completed = type === "item.completed";
+        // item ids ("item_0") repeat per turn, so namespace by turn.
+        const key = `cx${codexTurn}_${String(item.id ?? nid("ci"))}`;
+        const itype = String(item.type ?? "");
+        if (itype === "agent_message") {
+          const text = String(item.text ?? "");
+          const existing = items.find((x) => x.kind === "assistant" && x.srcId === key);
+          if (existing) {
+            patch(existing.id, { text, streaming: !completed });
+          } else {
+            items = [
+              ...items,
+              { kind: "assistant", id: nid("a"), srcId: key, text, ts: Date.now(), streaming: !completed },
+            ];
+          }
+          if (completed && text) ctx.push({ kind: "agent_chunk", text, ts: Date.now() });
+        } else if (itype !== "reasoning" && itype !== "") {
+          // command_execution / file_change / mcp_tool_call / web_search …
+          const t = codexTool(item, itype);
+          const status: "running" | "done" | "error" =
+            item.status === "failed" || item.exit_code === 1
+              ? "error"
+              : completed
+                ? "done"
+                : "running";
+          const existing = items.find((x) => x.kind === "tool" && x.toolId === key) as
+            | Extract<ChatItem, { kind: "tool" }>
+            | undefined;
+          if (existing) {
+            patch(existing.id, {
+              status,
+              result: t.result || existing.result,
+              detail: t.detail || existing.detail,
+            });
+          } else {
+            items = [
+              ...items,
+              { kind: "tool", id: nid("t"), toolId: key, name: t.name, detail: t.detail, input: item, status, result: t.result, ts: Date.now() },
+            ];
+          }
+          if (t.detail) {
+            ctx.push({ kind: "agent_chunk", text: t.detail, ts: Date.now() });
+            ctx.push({ kind: "agent_tool", tool: t.name, detail: t.detail, ts: Date.now() });
+          }
+        }
+      }
+    } else if (type === "system" && (evt as { subtype?: string }).subtype === "init") {
       const sid = (evt as { session_id?: string }).session_id;
       if (typeof sid === "string") claudeSessionId = sid;
       const sc = (evt as { slash_commands?: unknown }).slash_commands;
@@ -318,7 +429,7 @@ export const useChat = create<ChatStore>((set, get) => ({
     }
 
     set((s) => ({
-      bySession: { ...s.bySession, [sessionId]: { items, claudeSessionId, liveAssistantId } },
+      bySession: { ...s.bySession, [sessionId]: { items, claudeSessionId, liveAssistantId, codexTurn } },
     }));
     for (const ev of ctx) useAgent.getState().pushEvent(sessionId, ev);
   },

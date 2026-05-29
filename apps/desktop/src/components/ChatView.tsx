@@ -85,7 +85,7 @@ export function ChatView({ data, active }: Props) {
         onSend={send}
         onStop={() => useChat.getState().cancel(sessionId)}
         generating={generating}
-        commands={commands}
+        commands={data.session.agentId === "codex" ? CODEX_COMMANDS : commands}
         taRef={taRef}
       />
     </div>
@@ -93,6 +93,13 @@ export function ChatView({ data, active }: Props) {
 }
 
 const EMPTY_ITEMS: ChatItem[] = [];
+
+// Codex's slash commands (it doesn't expose them over the JSON stream the
+// way Claude Code does, so we list the known set for the menu).
+const CODEX_COMMANDS = [
+  "init", "review", "diff", "status", "model", "approvals",
+  "compact", "new", "mcp", "mention", "undo",
+];
 
 function Item({ item }: { item: ChatItem }) {
   if (item.kind === "user") {
@@ -210,33 +217,52 @@ function Composer({
     el.style.height = `${Math.min(el.scrollHeight, 200)}px`;
   }, [value, taRef]);
 
-  // Slash-command autocomplete: when the line is "/foo" (no space yet),
-  // surface matching commands so all your Claude Code commands/skills are
-  // one keystroke away. They run because `claude -p "/cmd"` executes them.
+  // Slash-command autocomplete — a prefilled, keyboard-navigable menu like
+  // the native CLIs. Typing "/" alone lists everything; "/rev" filters
+  // (prefix matches first, then substring). ↑/↓ to move, ↵/Tab to insert.
   const slashMatch = /^\/(\S*)$/.exec(value);
   const query = slashMatch?.[1]?.toLowerCase() ?? null;
+  const [dismissed, setDismissed] = useState(false);
+  const [sel, setSel] = useState(0);
+  useEffect(() => {
+    setSel(0);
+    if (query === null) setDismissed(false);
+  }, [query]);
   const matches =
-    query !== null
-      ? commands.filter((c) => c.toLowerCase().startsWith(query)).slice(0, 8)
+    query !== null && !dismissed
+      ? [
+          ...commands.filter((c) => c.toLowerCase().startsWith(query)),
+          ...commands.filter(
+            (c) => !c.toLowerCase().startsWith(query) && c.toLowerCase().includes(query),
+          ),
+        ].slice(0, 8)
       : [];
+  const menuOpen = matches.length > 0;
   const complete = (cmd: string) => {
     onChange(`/${cmd} `);
+    setDismissed(true);
     taRef.current?.focus();
   };
 
   return (
     <div className="border-t border-line px-5 py-3" style={{ background: "var(--color-ink-0, #1e1e1e)" }}>
       <div className="relative mx-auto w-full max-w-[760px]">
-        {matches.length > 0 && (
-          <div className="absolute bottom-full left-0 mb-2 max-h-60 w-full overflow-auto rounded-xl border border-line bg-ink-1 py-1 shadow-[0_8px_32px_rgba(0,0,0,0.4)]">
-            {matches.map((cmd) => (
+        {menuOpen && (
+          <div className="absolute bottom-full left-0 mb-2 max-h-72 w-full overflow-auto rounded-xl border border-line bg-ink-1 py-1 shadow-[0_8px_32px_rgba(0,0,0,0.4)]">
+            <div className="px-3 py-1 text-[11px] uppercase tracking-wider text-text-tertiary">
+              Commands
+            </div>
+            {matches.map((cmd, idx) => (
               <button
                 key={cmd}
                 onMouseDown={(e) => {
                   e.preventDefault();
                   complete(cmd);
                 }}
-                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[13px] hover:bg-white/[0.05]"
+                onMouseEnter={() => setSel(idx)}
+                className={`flex w-full items-center gap-2 px-3 py-1.5 text-left text-[13px] ${
+                  idx === sel ? "bg-white/[0.07]" : "hover:bg-white/[0.05]"
+                }`}
               >
                 <span className="font-mono text-accent">/{cmd}</span>
               </button>
@@ -249,11 +275,28 @@ function Composer({
           value={value}
           onChange={(e) => onChange(e.target.value)}
           onKeyDown={(e) => {
-            // Tab completes the top command match.
-            if (e.key === "Tab" && matches.length > 0) {
-              e.preventDefault();
-              complete(matches[0]!);
-              return;
+            // When the command menu is open, the arrows/Enter/Tab drive it.
+            if (menuOpen) {
+              if (e.key === "ArrowDown") {
+                e.preventDefault();
+                setSel((i) => Math.min(i + 1, matches.length - 1));
+                return;
+              }
+              if (e.key === "ArrowUp") {
+                e.preventDefault();
+                setSel((i) => Math.max(i - 1, 0));
+                return;
+              }
+              if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+                e.preventDefault();
+                complete(matches[sel] ?? matches[0]!);
+                return;
+              }
+              if (e.key === "Escape") {
+                e.preventDefault();
+                setDismissed(true);
+                return;
+              }
             }
             if (e.key === "Enter" && !e.shiftKey) {
               e.preventDefault();

@@ -633,26 +633,50 @@ struct ChatDone {
     code: Option<i32>,
 }
 
-/// Build the headless invocation. Chat mode currently targets Claude Code,
-/// the one CLI with a stable stream-json protocol; codex/freebuff fall back
-/// to the same flags and can be specialised here later.
-fn chat_command(_agent_id: &str, resume_id: Option<&str>, text: &str) -> (String, Vec<String>) {
-    let mut args = vec![
-        "-p".to_string(),
-        text.to_string(),
-        "--output-format".to_string(),
-        "stream-json".to_string(),
-        "--verbose".to_string(),
-        "--include-partial-messages".to_string(),
-        "--dangerously-skip-permissions".to_string(),
-    ];
-    if let Some(id) = resume_id {
-        if !id.is_empty() {
-            args.push("--resume".to_string());
-            args.push(id.to_string());
+/// Build the headless invocation per agent. Both Claude Code and Codex
+/// stream newline-delimited JSON (different schemas — parsed in the
+/// renderer). One process per turn; the prior turn's session/thread id is
+/// passed back for resume so context carries across turns.
+fn chat_command(agent_id: &str, resume_id: Option<&str>, text: &str) -> (String, Vec<String>) {
+    match agent_id {
+        "codex" => {
+            // codex exec --json emits JSONL (thread.started / item.* /
+            // turn.completed). Resume continues the same thread.
+            let mut args = vec!["exec".to_string()];
+            if let Some(id) = resume_id {
+                if !id.is_empty() {
+                    args.push("resume".to_string());
+                    args.push(id.to_string());
+                }
+            }
+            args.push("--json".to_string());
+            args.push("--dangerously-bypass-approvals-and-sandbox".to_string());
+            args.push("--skip-git-repo-check".to_string());
+            // `--` so a prompt that starts with '-' isn't read as a flag.
+            args.push("--".to_string());
+            args.push(text.to_string());
+            ("codex".to_string(), args)
+        }
+        // claude-code (and any other agent) → Claude Code stream-json.
+        _ => {
+            let mut args = vec![
+                "-p".to_string(),
+                text.to_string(),
+                "--output-format".to_string(),
+                "stream-json".to_string(),
+                "--verbose".to_string(),
+                "--include-partial-messages".to_string(),
+                "--dangerously-skip-permissions".to_string(),
+            ];
+            if let Some(id) = resume_id {
+                if !id.is_empty() {
+                    args.push("--resume".to_string());
+                    args.push(id.to_string());
+                }
+            }
+            ("claude".to_string(), args)
         }
     }
-    ("claude".to_string(), args)
 }
 
 #[tauri::command]

@@ -709,24 +709,71 @@ export async function curateLive(
   const rankOf = (c: Card): number =>
     c.score + (SOURCE_WEIGHT[c.source] ?? 0) + mediaWeight(c);
 
-  // Starter cards join the ranking pool (not just a tail) so they intermix
-  // as X-like content when live X/Bluesky results are sparse, instead of a
-  // wall of HN with starters dumped at the bottom.
-  const ranked = filterBrandCollisions([...liveUnique, ...fallback]).sort(
-    (a, b) => rankOf(b) - rankOf(a),
-  );
+  // ── Relevance gate (the fix for the doomer/politics/junk feed) ──
+  //
+  // Social search is token-AND + viral-biased: "langgraph performance"
+  // returns whatever viral AI-discourse/politics tweet merely contains
+  // "ai"/"tool"/"token". So we require a live card to actually mention a
+  // SPECIFIC subject the user is working on — a framework/product/stack
+  // term — not a generic AI word. Starter cards are the curated dev
+  // backstop and are exempt (they fill the tail when live is sparse).
+  const GENERIC = new Set([
+    "ai", "agent", "agents", "agentic", "tool", "tools", "llm", "llms",
+    "token", "tokens", "app", "apps", "code", "coding", "model", "models",
+    "api", "dev", "build", "building", "data", "prompt", "prompts",
+    "software", "tech", "startup", "feature", "features", "thing", "stuff",
+  ]);
+  // Anchor on the GOAL's stack + canonical domain only — these are the
+  // reliable, specific subject terms deriveGoal already cleaned. Using the
+  // raw directTopics/adjacent token soup would re-admit noise words
+  // ("keeps", "looping") that match anything.
+  const domainWords = (plan.goal?.domain ?? "").toLowerCase().split(/\s+/);
+  const anchors = Array.from(
+    new Set(
+      [...(plan.goal?.stack ?? []), ...domainWords].map((t) =>
+        t.toLowerCase().trim(),
+      ),
+    ),
+  ).filter((t) => t.length >= 3 && !GENERIC.has(t));
 
-  // Hard HN cap: at most ~12% of the feed (min 3). Applied after the sort
-  // so the HN items we keep are the highest-ranked ones.
+  const hasAnchor = (c: Card): boolean => {
+    if (anchors.length === 0) return true; // nothing specific to anchor on
+    const hay = (c.fallback?.text ?? "").toLowerCase();
+    return anchors.some((a) => hay.includes(a));
+  };
+  // Drop no-signal junk ("ok", "lol lmao even") unless it carries media.
+  const isJunk = (c: Card): boolean => {
+    const txt = (c.fallback?.text ?? "").trim();
+    const hasMedia = (c.fallback?.media?.length ?? 0) > 0;
+    return txt.length < 40 && !hasMedia;
+  };
+
+  const liveRanked = liveUnique
+    .filter((c) => !isJunk(c))
+    .filter(hasAnchor)
+    .sort((a, b) => rankOf(b) - rankOf(a));
+
+  // Per-author cap so one person's 45-part build-log thread can't flood.
+  const authorSeen = new Map<string, number>();
+  const liveCapped = liveRanked.filter((c) => {
+    const h = (c.fallback?.author?.handle ?? "").toLowerCase();
+    const n = (authorSeen.get(h) ?? 0) + 1;
+    authorSeen.set(h, n);
+    return n <= 2;
+  });
+
+  // Hard HN cap (≤12% of the feed, min 3).
   const HN_CAP = Math.max(3, Math.ceil(limit * 0.12));
   let hnCount = 0;
-  const balanced = ranked.filter((c) => {
+  const hnCapped = liveCapped.filter((c) => {
     if (c.source !== "hackernews") return true;
     hnCount += 1;
     return hnCount <= HN_CAP;
   });
 
-  const combined = balanced.slice(0, limit);
+  // Relevant live content on top; starter cards (curated dev backstop) fill
+  // the tail. A shorter, on-topic feed beats a long off-topic one.
+  const combined = filterBrandCollisions([...hnCapped, ...fallback]).slice(0, limit);
 
   return {
     plan,

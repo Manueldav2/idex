@@ -17,6 +17,7 @@ import {
 import type { SessionData } from "@/store/agent";
 import { useAgent } from "@/store/agent";
 import { useChat, type ChatItem } from "@/store/chat";
+import { Markdown } from "./Markdown";
 
 interface Props {
   data: SessionData;
@@ -31,6 +32,7 @@ interface Props {
 export function ChatView({ data, active }: Props) {
   const sessionId = data.session.id;
   const items = useChat((s) => s.bySession[sessionId]?.items ?? EMPTY_ITEMS);
+  const commands = useChat((s) => s.commands);
   const generating = data.session.state === "generating";
   const [draft, setDraft] = useState("");
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -83,6 +85,7 @@ export function ChatView({ data, active }: Props) {
         onSend={send}
         onStop={() => useChat.getState().cancel(sessionId)}
         generating={generating}
+        commands={commands}
         taRef={taRef}
       />
     </div>
@@ -95,9 +98,9 @@ function Item({ item }: { item: ChatItem }) {
   if (item.kind === "user") {
     return (
       <div className="flex justify-end">
-        <div className="max-w-[85%] rounded-2xl rounded-br-sm px-4 py-2.5 text-[14px] leading-relaxed text-white"
+        <div className="max-w-[85%] whitespace-pre-wrap break-words rounded-2xl rounded-br-sm px-4 py-2.5 text-[14px] leading-relaxed text-white"
           style={{ background: "var(--color-accent, #3D7BFF)" }}>
-          <Markdownish text={item.text} />
+          {item.text}
         </div>
       </div>
     );
@@ -105,7 +108,7 @@ function Item({ item }: { item: ChatItem }) {
   if (item.kind === "assistant") {
     return (
       <div className="text-[14px] leading-relaxed text-text-primary">
-        <Markdownish text={item.text} />
+        <Markdown text={item.text} />
         {item.streaming && <span className="ml-0.5 inline-block h-[1.05em] w-[2px] translate-y-[2px] animate-pulse bg-text-secondary align-middle" />}
       </div>
     );
@@ -188,6 +191,7 @@ function Composer({
   onSend,
   onStop,
   generating,
+  commands,
   taRef,
 }: {
   value: string;
@@ -195,6 +199,7 @@ function Composer({
   onSend: () => void;
   onStop: () => void;
   generating: boolean;
+  commands: string[];
   taRef: React.RefObject<HTMLTextAreaElement | null>;
 }) {
   // Auto-grow the textarea up to a cap.
@@ -205,21 +210,58 @@ function Composer({
     el.style.height = `${Math.min(el.scrollHeight, 200)}px`;
   }, [value, taRef]);
 
+  // Slash-command autocomplete: when the line is "/foo" (no space yet),
+  // surface matching commands so all your Claude Code commands/skills are
+  // one keystroke away. They run because `claude -p "/cmd"` executes them.
+  const slashMatch = /^\/(\S*)$/.exec(value);
+  const query = slashMatch?.[1]?.toLowerCase() ?? null;
+  const matches =
+    query !== null
+      ? commands.filter((c) => c.toLowerCase().startsWith(query)).slice(0, 8)
+      : [];
+  const complete = (cmd: string) => {
+    onChange(`/${cmd} `);
+    taRef.current?.focus();
+  };
+
   return (
     <div className="border-t border-line px-5 py-3" style={{ background: "var(--color-ink-0, #1e1e1e)" }}>
-      <div className="mx-auto flex w-full max-w-[760px] items-end gap-2 rounded-2xl border border-line bg-ink-1 px-3 py-2 focus-within:border-accent/50">
+      <div className="relative mx-auto w-full max-w-[760px]">
+        {matches.length > 0 && (
+          <div className="absolute bottom-full left-0 mb-2 max-h-60 w-full overflow-auto rounded-xl border border-line bg-ink-1 py-1 shadow-[0_8px_32px_rgba(0,0,0,0.4)]">
+            {matches.map((cmd) => (
+              <button
+                key={cmd}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  complete(cmd);
+                }}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[13px] hover:bg-white/[0.05]"
+              >
+                <span className="font-mono text-accent">/{cmd}</span>
+              </button>
+            ))}
+          </div>
+        )}
+        <div className="flex w-full items-end gap-2 rounded-2xl border border-line bg-ink-1 px-3 py-2 focus-within:border-accent/50">
         <textarea
           ref={taRef}
           value={value}
           onChange={(e) => onChange(e.target.value)}
           onKeyDown={(e) => {
+            // Tab completes the top command match.
+            if (e.key === "Tab" && matches.length > 0) {
+              e.preventDefault();
+              complete(matches[0]!);
+              return;
+            }
             if (e.key === "Enter" && !e.shiftKey) {
               e.preventDefault();
               onSend();
             }
           }}
           rows={1}
-          placeholder="Message the agent…"
+          placeholder="Message the agent…  (/ for commands)"
           className="max-h-[200px] flex-1 resize-none bg-transparent py-1 text-[14px] leading-relaxed text-text-primary outline-none placeholder:text-text-tertiary"
         />
         {generating ? (
@@ -241,30 +283,8 @@ function Composer({
             <ArrowUp className="size-4" strokeWidth={2.25} />
           </button>
         )}
+        </div>
       </div>
-    </div>
-  );
-}
-
-/** Light markdown: fenced code blocks → monospace boxes, everything else
- *  rendered as wrapped text. Enough to read code without a markdown dep. */
-function Markdownish({ text }: { text: string }) {
-  if (!text) return null;
-  const parts = text.split(/```/);
-  return (
-    <div className="whitespace-pre-wrap break-words">
-      {parts.map((part, i) =>
-        i % 2 === 1 ? (
-          <pre
-            key={i}
-            className="my-2 overflow-auto rounded-lg border border-line bg-ink-2/60 px-3 py-2 font-mono text-[12.5px] leading-snug"
-          >
-            {part.replace(/^[a-zA-Z0-9]*\n/, "")}
-          </pre>
-        ) : (
-          <span key={i}>{part}</span>
-        ),
-      )}
     </div>
   );
 }

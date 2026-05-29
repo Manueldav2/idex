@@ -42,6 +42,9 @@ interface SessionChat {
 
 interface ChatStore {
   bySession: Record<string, SessionChat>;
+  /** Slash commands the agent exposes (from the init event) — used for
+   *  composer autocomplete so all your commands/skills are discoverable. */
+  commands: string[];
   bind: () => () => void;
   send: (sessionId: string, text: string) => Promise<void>;
   cancel: (sessionId: string) => void;
@@ -104,6 +107,7 @@ function resultText(content: unknown): string {
 
 export const useChat = create<ChatStore>((set, get) => ({
   bySession: {},
+  commands: [],
 
   bind() {
     const offChat = ipc().agent.onChat((evt) => {
@@ -226,6 +230,10 @@ export const useChat = create<ChatStore>((set, get) => ({
     if (type === "system" && (evt as { subtype?: string }).subtype === "init") {
       const sid = (evt as { session_id?: string }).session_id;
       if (typeof sid === "string") claudeSessionId = sid;
+      const sc = (evt as { slash_commands?: unknown }).slash_commands;
+      if (Array.isArray(sc) && sc.length > 0 && get().commands.length === 0) {
+        set({ commands: sc.filter((x): x is string => typeof x === "string") });
+      }
     } else if (type === "stream_event") {
       const e = (evt as { event?: Record<string, unknown> }).event;
       const et = e?.type as string | undefined;

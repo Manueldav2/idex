@@ -819,6 +819,104 @@ pub async fn agent_chat_cancel(session_id: String) -> Result<(), String> {
     Ok(())
 }
 
+/* ────────────────────────────────────────────────────────────── *
+ * Chat attachments (images)                                        *
+ *                                                                  *
+ * The renderer can't write binary files to disk on its own, so it  *
+ * hands us base64-encoded image bytes and we persist them to a     *
+ * temp dir. We return absolute paths, which the renderer folds     *
+ * into the prompt ("read these images with the Read tool") so any  *
+ * agent that can open a file can see the picture — no agent-       *
+ * specific multimodal wire format required.                        *
+ * ────────────────────────────────────────────────────────────── */
+
+#[derive(Deserialize)]
+pub struct AttachmentIn {
+    /// Original filename (best-effort; sanitized before use).
+    pub name: String,
+    /// Raw base64 payload — NO `data:image/png;base64,` prefix (the
+    /// renderer strips it before sending).
+    #[serde(rename = "dataBase64")]
+    pub data_base64: String,
+}
+
+/// Persist pasted/dropped/attached images to a temp dir and hand back
+/// their absolute paths. One file per attachment; collisions avoided
+/// with a per-file UUID prefix.
+#[tauri::command]
+pub async fn agent_save_attachments(files: Vec<AttachmentIn>) -> Result<Vec<String>, String> {
+    let dir = std::env::temp_dir().join("idex-attachments");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create attachment dir: {e}"))?;
+
+    let mut paths = Vec::with_capacity(files.len());
+    for f in files {
+        let bytes = base64_decode(f.data_base64.trim())
+            .ok_or_else(|| "attachment is not valid base64".to_string())?;
+        let safe = sanitize_filename(&f.name);
+        let fname = format!("{}-{}", Uuid::new_v4(), safe);
+        let path = dir.join(&fname);
+        std::fs::write(&path, &bytes).map_err(|e| format!("write attachment: {e}"))?;
+        paths.push(path.to_string_lossy().to_string());
+    }
+    Ok(paths)
+}
+
+/// Keep filenames boring and filesystem-safe: alnum, dot, dash, and
+/// underscore survive; everything else becomes `_`. Falls back to a
+/// generic name so we never write a zero-length filename.
+fn sanitize_filename(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let cleaned: String = base
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+        .collect();
+    let trimmed = cleaned.trim_matches('.').to_string();
+    if trimmed.is_empty() { "image.png".to_string() } else { trimmed }
+}
+
+/// Minimal, dependency-free standard-base64 decoder (RFC 4648).
+/// Ignores ASCII whitespace; tolerates missing/partial `=` padding.
+/// Returns `None` on any invalid (non-alphabet, non-`=`) byte.
+fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+
+    let mut out = Vec::with_capacity(input.len() / 4 * 3);
+    let mut quad = [0u8; 4];
+    let mut n = 0usize;
+    for &c in input.as_bytes() {
+        if c == b'=' || c.is_ascii_whitespace() {
+            continue;
+        }
+        quad[n] = val(c)?;
+        n += 1;
+        if n == 4 {
+            out.push((quad[0] << 2) | (quad[1] >> 4));
+            out.push((quad[1] << 4) | (quad[2] >> 2));
+            out.push((quad[2] << 6) | quad[3]);
+            n = 0;
+        }
+    }
+    match n {
+        0 => {}
+        2 => out.push((quad[0] << 2) | (quad[1] >> 4)),
+        3 => {
+            out.push((quad[0] << 2) | (quad[1] >> 4));
+            out.push((quad[1] << 4) | (quad[2] >> 2));
+        }
+        _ => return None, // a lone leftover sextet can't form a byte
+    }
+    Some(out)
+}
+
 #[tauri::command]
 pub async fn agent_list() -> Result<Vec<Session>, String> {
     let sessions = REG.sessions.lock();

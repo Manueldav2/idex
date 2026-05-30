@@ -55,6 +55,14 @@ declare global {
         launchExternal: (opts: ExternalAgentLaunchOptions) => Promise<ExternalAgentLaunchResult>;
         /** Headless chat: send a turn (spawns `claude --print stream-json`). */
         chatSend: (args: AgentChatSendArgs) => Promise<void>;
+        /**
+         * Persist pasted/dropped images to a temp dir and return their
+         * absolute paths, so a chat turn can reference them by path.
+         * `dataBase64` is the raw base64 payload (no data-URL prefix).
+         */
+        saveAttachments: (
+          files: { name: string; dataBase64: string }[],
+        ) => Promise<string[]>;
         /** Cancel the in-flight chat turn for a session. */
         chatCancel: (sessionId: string) => Promise<void>;
         /** Raw NDJSON stdout/stderr lines from the chat process. */

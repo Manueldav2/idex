@@ -104,6 +104,8 @@ export async function installTauriBridge(): Promise<void> {
         invoke<ExternalAgentLaunchResult>("agent_launch_external", { opts }),
       chatSend: (args: AgentChatSendArgs) =>
         invoke<void>("agent_chat_send", { args }),
+      saveAttachments: (files: { name: string; dataBase64: string }[]) =>
+        invoke<string[]>("agent_save_attachments", { files }),
       chatCancel: (sessionId: string) =>
         invoke<void>("agent_chat_cancel", { sessionId }),
       onChat(cb) {

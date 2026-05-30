@@ -16,8 +16,26 @@ import { useFeed } from "./feed";
  * grounded in what the agent is genuinely doing — not just keywords.
  */
 
+/** An image the user is attaching to a turn (paste / drop / file pick). */
+export interface Attachment {
+  id: string;
+  /** Original filename, used for the on-disk temp file. */
+  name: string;
+  /** MIME type, e.g. "image/png". */
+  mime: string;
+  /** `data:<mime>;base64,…` — used for the in-chat thumbnail preview. */
+  dataUrl: string;
+}
+
 export type ChatItem =
-  | { kind: "user"; id: string; text: string; ts: number }
+  | {
+      kind: "user";
+      id: string;
+      text: string;
+      ts: number;
+      /** Thumbnails to render with the message (data URLs). */
+      images?: { src: string; name: string }[];
+    }
   | { kind: "assistant"; id: string; text: string; ts: number; streaming: boolean; srcId?: string }
   | {
       kind: "tool";
@@ -50,7 +68,7 @@ interface ChatStore {
    *  composer autocomplete so all your commands/skills are discoverable. */
   commands: string[];
   bind: () => () => void;
-  send: (sessionId: string, text: string) => Promise<void>;
+  send: (sessionId: string, text: string, attachments?: Attachment[]) => Promise<void>;
   cancel: (sessionId: string) => void;
   ingestLine: (sessionId: string, line: string, isStderr: boolean) => void;
   ingestDone: (sessionId: string) => void;
@@ -66,6 +84,12 @@ const EMPTY: SessionChat = {
 
 let _idc = 0;
 const nid = (p: string): string => `${p}-${_idc++}`;
+
+/** Drop the `data:<mime>;base64,` prefix, leaving the raw base64 payload. */
+function stripDataUrl(dataUrl: string): string {
+  const comma = dataUrl.indexOf(",");
+  return comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
+}
 
 /** Human-readable one-liner for a tool's input — also the curator signal. */
 function toolDetail(name: string, input: Record<string, unknown>): string {
@@ -172,26 +196,70 @@ export const useChat = create<ChatStore>((set, get) => ({
     return get().bySession[sessionId] ?? EMPTY;
   },
 
-  async send(sessionId, text) {
+  async send(sessionId, text, attachments) {
     const t = text.trim();
-    if (!t) return;
+    const atts = attachments ?? [];
+    if (!t && atts.length === 0) return;
     const sd = useAgent.getState().sessions[sessionId];
     if (!sd) return;
     const cur = get().bySession[sessionId] ?? { ...EMPTY };
 
+    const images = atts.map((a) => ({ src: a.dataUrl, name: a.name }));
     set((s) => ({
       bySession: {
         ...s.bySession,
         [sessionId]: {
           ...cur,
-          items: [...cur.items, { kind: "user", id: nid("u"), text: t, ts: Date.now() }],
+          items: [
+            ...cur.items,
+            {
+              kind: "user",
+              id: nid("u"),
+              text: t,
+              ts: Date.now(),
+              images: images.length ? images : undefined,
+            },
+          ],
           liveAssistantId: null,
         },
       },
     }));
 
+    // Persist any attached images to disk and reference them by path in
+    // the prompt, so the agent opens them with its Read tool. We keep the
+    // visible message clean (just the user's words + thumbnails) and only
+    // append the paths to the text the CLI actually receives. A save
+    // failure is non-fatal: we degrade to a text-only turn and say so.
+    let promptText = t;
+    if (atts.length > 0) {
+      try {
+        const files = atts.map((a) => ({ name: a.name, dataBase64: stripDataUrl(a.dataUrl) }));
+        const paths = (await ipc().agent.saveAttachments(files)) ?? [];
+        if (paths.length > 0) {
+          const noun = paths.length > 1 ? "images" : "image";
+          const them = paths.length > 1 ? "them" : "it";
+          const list = paths.map((p) => `- ${p}`).join("\n");
+          promptText = `${t}${t ? "\n\n" : ""}[The user attached ${paths.length} ${noun}. View ${them} with the Read tool:]\n${list}`;
+        }
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        set((s) => {
+          const c = s.bySession[sessionId] ?? { ...EMPTY };
+          return {
+            bySession: {
+              ...s.bySession,
+              [sessionId]: {
+                ...c,
+                items: [...c.items, { kind: "error", id: nid("e"), text: `Couldn't attach image: ${msg}`, ts: Date.now() }],
+              },
+            },
+          };
+        });
+      }
+    }
+
     // Feed the curator + run the core IDEX loop (expand feed, curate).
-    useAgent.getState().pushUserEvent(sessionId, t);
+    useAgent.getState().pushUserEvent(sessionId, t || "(shared an image)");
     useAgent.getState().setActive(sessionId);
     useAgent.setState((s) => {
       const ex = s.sessions[sessionId];
@@ -212,7 +280,7 @@ export const useChat = create<ChatStore>((set, get) => ({
         agentId: sd.session.agentId as AgentId,
         cwd: sd.session.cwd || undefined,
         resumeId: cur.claudeSessionId || undefined,
-        text: t,
+        text: promptText,
       });
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);

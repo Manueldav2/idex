@@ -174,6 +174,17 @@ export const IPC = {
   PROJECTS_CREATE_FOLDER: "projects:create-folder",
   COMPOSIO_CONNECT_X: "composio:connect-x",
   COMPOSIO_STATUS: "composio:status",
+  /**
+   * Headless chat (stream-json). Send/cancel a turn + persist attachments
+   * (invoke), and the two streaming events the main process pushes back.
+   * Implemented by electron/agent-chat.ts. The event channel names match
+   * the Tauri bridge so store/chat.ts is backend-agnostic.
+   */
+  AGENT_CHAT_SEND: "agent:chat:send",
+  AGENT_CHAT_CANCEL: "agent:chat:cancel",
+  AGENT_SAVE_ATTACHMENTS: "agent:save-attachments",
+  AGENT_CHAT_LINE: "agent:chat",
+  AGENT_CHAT_DONE: "agent:chat:done",
 } as const;
 
 export type IpcChannel = (typeof IPC)[keyof typeof IPC];

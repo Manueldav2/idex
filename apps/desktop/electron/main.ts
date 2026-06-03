@@ -4,9 +4,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   IPC,
+  KEYCHAIN_KEY,
   type AgentSpawnOptions,
   type AgentInput,
   type AgentResize,
+  type AgentChatSendArgs,
   type AppConfig,
   type ExternalAgentLaunchOptions,
   type ComposioConnectXRequest,
@@ -15,6 +17,7 @@ import {
   type ProjectCreateFolderResult,
 } from "@idex/types";
 import { agentHost } from "./agent-host.js";
+import { agentChatHost } from "./agent-chat.js";
 import { configStore } from "./config-store.js";
 import { keychain } from "./keychain.js";
 import { workspace } from "./workspace.js";
@@ -100,12 +103,18 @@ function createMainWindow() {
   mainWindow.on("closed", () => {
     mainWindow = null;
     agentHost.killAll();
+    agentChatHost.killAll();
   });
 }
 
 function registerIpc() {
   agentHost.setCallbacks({
     onOutput: (chunk) => mainWindow?.webContents.send(IPC.AGENT_OUTPUT_STREAM, chunk),
+    onState: (event) => mainWindow?.webContents.send(IPC.AGENT_STATE, event),
+  });
+  agentChatHost.setCallbacks({
+    onLine: (line) => mainWindow?.webContents.send(IPC.AGENT_CHAT_LINE, line),
+    onDone: (done) => mainWindow?.webContents.send(IPC.AGENT_CHAT_DONE, done),
     onState: (event) => mainWindow?.webContents.send(IPC.AGENT_STATE, event),
   });
 
@@ -124,6 +133,17 @@ function registerIpc() {
   ipcMain.handle(IPC.AGENT_KILL, async (_, sessionId: string) => agentHost.kill(sessionId));
   ipcMain.handle(IPC.SESSION_LIST, async () => agentHost.list());
   ipcMain.handle(IPC.AGENT_INSTALL_CLI, async (_, agentId: string) => installAgentCli(agentId));
+
+  ipcMain.handle(IPC.AGENT_CHAT_SEND, async (_, args: AgentChatSendArgs) => {
+    const r = agentChatHost.send(args);
+    if (!r.ok) throw new Error(r.error ?? "Failed to start chat turn");
+  });
+  ipcMain.handle(IPC.AGENT_CHAT_CANCEL, async (_, sessionId: string) =>
+    agentChatHost.cancel(sessionId),
+  );
+  ipcMain.handle(IPC.AGENT_SAVE_ATTACHMENTS, async (_, files: { name: string; dataBase64: string }[]) =>
+    agentChatHost.saveAttachments(files),
+  );
 
   ipcMain.handle(IPC.AGENT_LAUNCH_EXTERNAL, async (_, opts: ExternalAgentLaunchOptions) =>
     launchExternalAgent(opts),
@@ -233,8 +253,38 @@ async function createProjectFolder(
   }
 }
 
-app.whenReady().then(() => {
+/**
+ * One-shot key bootstrap. When the user launches IDEX with COMPOSIO_API_KEY,
+ * COMPOSIO_AUTH_CONFIG_ID, or OPENROUTER_API_KEY set in their environment,
+ * we copy each value into the OS keychain on the first launch where the
+ * slot is empty. After that, the env vars are no longer needed — the
+ * keychain is the source of truth. Existing keychain values are NEVER
+ * overwritten so a user who rotated keys via Settings doesn't get clobbered.
+ */
+const KEY_ENV_BINDINGS: Array<{ key: KeychainKey; env: string }> = [
+  { key: KEYCHAIN_KEY.COMPOSIO_API_KEY, env: "COMPOSIO_API_KEY" },
+  { key: KEYCHAIN_KEY.COMPOSIO_AUTH_CONFIG_ID, env: "COMPOSIO_AUTH_CONFIG_ID" },
+  { key: KEYCHAIN_KEY.OPENROUTER_API_KEY, env: "OPENROUTER_API_KEY" },
+];
+
+async function bootstrapKeysFromEnv(): Promise<void> {
+  for (const { key, env } of KEY_ENV_BINDINGS) {
+    const fromEnv = process.env[env]?.trim();
+    if (!fromEnv) continue;
+    const existing = await keychain.get(key);
+    if (existing && existing.length > 0) continue;
+    try {
+      await keychain.set(key, fromEnv);
+      console.log(`[idex] bootstrapped ${key} from $${env}`);
+    } catch (e) {
+      console.warn(`[idex] failed to bootstrap ${key} from $${env}`, e);
+    }
+  }
+}
+
+app.whenReady().then(async () => {
   nativeTheme.themeSource = "dark";
+  await bootstrapKeysFromEnv();
   registerIpc();
   createMainWindow();
 
@@ -248,4 +298,7 @@ app.on("window-all-closed", () => {
   if (process.platform !== "darwin") app.quit();
 });
 
-app.on("before-quit", () => agentHost.killAll());
+app.on("before-quit", () => {
+  agentHost.killAll();
+  agentChatHost.killAll();
+});

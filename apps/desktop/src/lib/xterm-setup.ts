@@ -97,6 +97,13 @@ export function createXterm(opts?: {
     scrollback: opts?.scrollback ?? 10000,
     smoothScrollDuration: 0,
     customGlyphs: true,
+    // Horizontally rescale single-cell glyphs whose rasterisation spills into
+    // the neighbouring cell (ambiguous-width symbols) — matches VS Code and
+    // keeps box-drawing / symbol rows from bleeding. Emoji are never rescaled.
+    rescaleOverlappingGlyphs: true,
+    // Option+key sends Meta on macOS so agent-TUI keybindings behave as
+    // expected (matches the leading Claude Code web UIs).
+    macOptionIsMeta: true,
     // Required so the Unicode 11 addon can install its width provider.
     allowProposedApi: true,
     theme: { ...IDEX_TERMINAL_THEME, ...(opts?.theme ?? {}) },

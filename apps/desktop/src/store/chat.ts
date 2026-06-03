@@ -180,10 +180,19 @@ export const useChat = create<ChatStore>((set, get) => ({
   commands: [],
 
   bind() {
-    const offChat = ipc().agent.onChat((evt) => {
+    // Defensive: App.tsx calls this unconditionally on mount, so a backend
+    // that hasn't wired the chat IPC must never crash the whole app at boot
+    // (this is exactly what `agent.onChat is not a function` did on Electron
+    // before the chat host was ported). Degrade to a no-op instead.
+    const a = ipc().agent;
+    if (typeof a.onChat !== "function" || typeof a.onChatDone !== "function") {
+      console.warn("[idex] chat IPC unavailable on this backend; chat surface disabled");
+      return () => {};
+    }
+    const offChat = a.onChat((evt) => {
       get().ingestLine(evt.sessionId, evt.line, evt.stderr);
     });
-    const offDone = ipc().agent.onChatDone((evt) => {
+    const offDone = a.onChatDone((evt) => {
       get().ingestDone(evt.sessionId);
     });
     return () => {

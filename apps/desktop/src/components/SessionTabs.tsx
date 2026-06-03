@@ -33,6 +33,8 @@ export function SessionTabs() {
   const createSession = useAgent((s) => s.createSession);
   const closeSession = useAgent((s) => s.closeSession);
   const selectedAgent = useSettings((s) => s.config.selectedAgent);
+  const agentSurface = useSettings((s) => s.config.agentSurface);
+  const patchConfig = useSettings((s) => s.patch);
 
   const [pickerOpen, setPickerOpen] = useState(false);
   const pickerRef = useRef<HTMLDivElement | null>(null);
@@ -141,6 +143,37 @@ export function SessionTabs() {
                 <span className="text-[10.5px] text-text-tertiary">{opt.sub}</span>
               </button>
             ))}
+            <div className="border-t border-line/60 p-2">
+              <div className="px-1 pb-1.5 text-[10px] uppercase tracking-[0.12em] text-text-tertiary">
+                Surface
+              </div>
+              <div className="flex items-center rounded border border-line bg-ink-2 p-[2px]">
+                {(["terminal", "chat"] as const).map((surf) => {
+                  const active = agentSurface === surf;
+                  return (
+                    <button
+                      key={surf}
+                      onClick={() => void patchConfig({ agentSurface: surf })}
+                      className={`flex-1 rounded-[3px] px-2 py-1 text-[11.5px] capitalize transition-colors ${
+                        active
+                          ? "bg-line-soft text-text-primary"
+                          : "text-text-secondary hover:text-text-primary"
+                      }`}
+                      title={
+                        surf === "terminal"
+                          ? "Embedded terminal — render the agent's full TUI inline"
+                          : "Headless chat — structured messages + tool-call cards"
+                      }
+                    >
+                      {surf}
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="px-1 pt-1.5 text-[10.5px] text-text-tertiary leading-snug">
+                New sessions open here. Open tabs keep their surface.
+              </div>
+            </div>
           </div>
         )}
       </div>

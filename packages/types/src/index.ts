@@ -320,6 +320,18 @@ export interface AppConfig {
   xBearerToken: string | null;
   /** Opt-in anonymised telemetry for card impressions / thumbs. */
   curatorTelemetryEnabled: boolean;
+  /**
+   * Which surface new agent sessions open in. "terminal" = the embedded
+   * xterm that renders the agent's full TUI (the default); "chat" = the
+   * headless stream-json renderer (messages + tool-call cards).
+   */
+  agentSurface: SessionMode;
+  /**
+   * Use the GPU (WebGL) terminal renderer instead of the default DOM
+   * renderer. DOM is the proven-correct default (no ghosting, never a black
+   * canvas); enable this only for extra throughput on very heavy output.
+   */
+  terminalGpuAcceleration: boolean;
 }
 
 export const DEFAULT_APP_CONFIG: AppConfig = {
@@ -338,6 +350,8 @@ export const DEFAULT_APP_CONFIG: AppConfig = {
   recentProjects: [],
   xBearerToken: null,
   curatorTelemetryEnabled: false,
+  agentSurface: "terminal",
+  terminalGpuAcceleration: false,
 };
 
 /* ────────────────────────────────────────── *

@@ -139,7 +139,13 @@ export const useAgent = create<AgentStore>((set, get) => ({
     // The `claude --print stream-json` process is started per turn by the
     // chat store when the user sends a message. So we just register the
     // session locally and make it active.
-    const mode: SessionMode = opts.mode ?? "chat";
+    //
+    // The surface defaults to the user's `agentSurface` preference
+    // ("terminal" — the embedded xterm — out of the box), so ⌘T / new tabs
+    // bring the agent's real TUI back inline. An explicit opts.mode (e.g.
+    // the tab-strip toggle) always wins.
+    const mode: SessionMode =
+      opts.mode ?? useSettings.getState().config.agentSurface ?? "terminal";
     if (mode === "chat") {
       const id = crypto.randomUUID();
       const session: Session = {

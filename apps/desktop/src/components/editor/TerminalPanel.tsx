@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Terminal as XTerm } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
-import { WebglAddon } from "@xterm/addon-webgl";
+import { createXterm, attachRenderer, type RendererHandle } from "@/lib/xterm-setup";
 import { ChevronDown, Plus, X } from "lucide-react";
 import { useAgent, type SessionData } from "@/store/agent";
 import { useWorkspace } from "@/store/workspace";
+import { useSettings } from "@/store/settings";
 import { ipc } from "@/lib/ipc";
 import { cn } from "@/lib/cn";
 
@@ -256,61 +257,28 @@ function ShellView({ data, active }: { data: SessionData; active: boolean }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const xtermRef = useRef<XTerm | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
+  const rendererRef = useRef<RendererHandle | null>(null);
   const activeRef = useRef(active);
   const sessionId = data.session.id;
 
   useEffect(() => {
     if (!containerRef.current) return;
 
-    // VS Code terminal config — see SessionView for the source links.
-    const term = new XTerm({
-      fontFamily: "'IdexMono', Menlo, Monaco, 'Courier New', monospace",
-      fontSize: 12,
-      lineHeight: 1,
-      letterSpacing: 0,
-      fontWeight: "normal",
-      fontWeightBold: "bold",
-      minimumContrastRatio: 4.5,
-      drawBoldTextInBrightColors: false,
-      allowTransparency: false,
-      convertEol: false,
-      cursorBlink: true,
-      cursorStyle: "block",
-      cursorInactiveStyle: "outline",
-      scrollback: 8000,
-      smoothScrollDuration: 0,
-      customGlyphs: true,
-      theme: {
-        background: "#0B0C10",
-        foreground: "#EEF0F3",
-        cursor: "#3D7BFF",
-        cursorAccent: "#0B0C10",
-        selectionBackground: "rgba(61,123,255,0.22)",
-        black: "#0B0C10",
-        red: "#FF6B6B",
-        green: "#5EEAD4",
-        yellow: "#FBBF24",
-        blue: "#3D7BFF",
-        magenta: "#A78BFA",
-        cyan: "#22D3EE",
-        white: "#EEF0F3",
-        brightBlack: "#8A91A2",
-        brightWhite: "#FFFFFF",
-      },
-    });
-    const fit = new FitAddon();
-    term.loadAddon(fit);
+    // Shared perfect-fidelity xterm (see lib/xterm-setup). The shell keeps
+    // the factory's default #0B0C10 background, which matches the editor's
+    // terminal pane. WebGL renderer with DOM fallback comes from
+    // attachRenderer — no more bare dispose-on-context-loss that left the
+    // old shell terminal black after a GPU reset.
+    const { term, fit } = createXterm({ scrollback: 8000 });
     term.open(containerRef.current);
-    try {
-      const webgl = new WebglAddon();
-      webgl.onContextLoss(() => webgl.dispose());
-      term.loadAddon(webgl);
-    } catch (e) {
-      console.warn("[idex] WebGL renderer unavailable for shell, using canvas", e);
-    }
+    const renderer = attachRenderer(
+      term,
+      useSettings.getState().config.terminalGpuAcceleration,
+    );
     fit.fit();
     xtermRef.current = term;
     fitRef.current = fit;
+    rendererRef.current = renderer;
 
     const reportResize = () => {
       try {
@@ -335,6 +303,7 @@ function ShellView({ data, active }: { data: SessionData; active: boolean }) {
     const ro = new ResizeObserver(() => {
       try {
         fit.fit();
+        renderer.clearAtlas();
         reportResize();
       } catch {
         /* ignore */
@@ -348,8 +317,10 @@ function ShellView({ data, active }: { data: SessionData; active: boolean }) {
       offOutput();
       onTermData.dispose();
       ro.disconnect();
+      renderer.dispose();
       term.dispose();
       xtermRef.current = null;
+      rendererRef.current = null;
     };
   }, [sessionId]);
 
@@ -359,7 +330,14 @@ function ShellView({ data, active }: { data: SessionData; active: boolean }) {
       const id = setTimeout(() => {
         try {
           fitRef.current?.fit();
-          xtermRef.current?.focus();
+          // Coming back from display:none can leave a stale GPU atlas →
+          // clear it and repaint every cell so the prompt isn't half-drawn.
+          const t = xtermRef.current;
+          if (t) {
+            rendererRef.current?.clearAtlas();
+            t.refresh(0, t.rows - 1);
+            t.focus();
+          }
         } catch {
           /* ignore */
         }

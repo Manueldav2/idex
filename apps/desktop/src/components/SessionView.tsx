@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import { Terminal as XTerm } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
+import { createXterm, attachRenderer, type RendererHandle } from "@/lib/xterm-setup";
 import type { SessionData } from "@/store/agent";
 import { useAgent } from "@/store/agent";
 import { useFeed } from "@/store/feed";
@@ -33,6 +34,7 @@ export function SessionView({ data, active }: Props) {
   const containerRef = useRef<HTMLDivElement>(null);
   const xtermRef = useRef<XTerm | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
+  const rendererRef = useRef<RendererHandle | null>(null);
   // The single lockstep resize function — defined in the mount effect,
   // exposed via this ref so every other effect (tab switch, cockpit mode,
   // wake-from-sleep, feed collapse) resizes through the SAME path. There
@@ -71,70 +73,30 @@ export function SessionView({ data, active }: Props) {
   useEffect(() => {
     if (!containerRef.current) return;
 
-    /*
-     * Verbatim VS Code terminal config — pulled from
-     * microsoft/vscode/src/vs/workbench/contrib/terminal/browser/xterm/xtermTerminal.ts
-     * and microsoft/vscode/src/vs/workbench/contrib/terminal/common/terminalConfiguration.ts.
-     * Cursor inherits this. Claude Code renders perfectly under it
-     * because every value here is what xterm.js's authors actually
-     * test against — and lineHeight: 1 makes cell math trivially
-     * exact (no fractional rounding artifacts).
-     */
-    const term = new XTerm({
-      fontFamily: "'IdexMono', Menlo, Monaco, 'Courier New', monospace",
-      fontSize: 12,
-      lineHeight: 1,
-      letterSpacing: 0,
-      fontWeight: "normal",
-      fontWeightBold: "bold",
-      minimumContrastRatio: 4.5,
-      drawBoldTextInBrightColors: false,
-      allowTransparency: false,
-      convertEol: false,
-      cursorBlink: true,
-      cursorStyle: "block",
-      cursorInactiveStyle: "outline",
+    // Perfect-fidelity xterm — every rendering decision lives in
+    // lib/xterm-setup so the agent terminal and the editor's shell can't
+    // drift. The only per-surface tweak is the background: the agent pane
+    // sits on --color-ink-0 (#1e1e1e) so the canvas merges into the cockpit
+    // chrome with no visible bezel.
+    const { term, fit } = createXterm({
       scrollback: 10000,
-      smoothScrollDuration: 0,
-      // Box-drawing / Powerline glyphs rasterised by xterm itself, cell-
-      // aligned, instead of relying on the font — keeps Claude Code's
-      // tables and borders crisp under the DOM renderer.
-      customGlyphs: true,
-      theme: {
-        // Match --color-ink-0 so the terminal canvas merges seamlessly
-        // with the surrounding cockpit chrome — no visible bezel between
-        // app background and terminal cells.
-        background: "#1e1e1e",
-        foreground: "#EEF0F3",
-        cursor: "#3D7BFF",
-        cursorAccent: "#1e1e1e",
-        selectionBackground: "rgba(61,123,255,0.22)",
-        black: "#1e1e1e",
-        red: "#FF6B6B",
-        green: "#5EEAD4",
-        yellow: "#FBBF24",
-        blue: "#3D7BFF",
-        magenta: "#A78BFA",
-        cyan: "#22D3EE",
-        white: "#EEF0F3",
-        brightBlack: "#8A91A2",
-        brightWhite: "#FFFFFF",
-      },
+      theme: { background: "#1e1e1e", cursorAccent: "#1e1e1e", black: "#1e1e1e" },
     });
-    const fit = new FitAddon();
-    term.loadAddon(fit);
     term.open(containerRef.current);
 
-    // DOM renderer (no WebGL/canvas addon). The WebGL renderer is faster
-    // but rasterizes glyphs into a texture atlas, and on Claude Code's
-    // rapid cursor-up REDRAWS (it's an Ink TUI that overwrites regions in
-    // place) the atlas/framebuffer wasn't always cleared, leaving doubled
-    // / ghosted text. The DOM renderer updates one element per cell, so an
-    // overwritten cell is genuinely replaced — no ghost. For an agent
-    // terminal the throughput is well within DOM-renderer territory.
+    // Renderer: DOM by default — verified to render Claude's TUI (box,
+    // mascot, in-place spinner/table redraws) with zero ghosting once
+    // unicode11 fixed the width drift that was the real cause of the old
+    // doubling. GPU/WebGL is opt-in via config for very heavy output;
+    // clearAtlas() (a no-op on DOM) keeps it clean across resizes when on.
+    const renderer = attachRenderer(
+      term,
+      useSettings.getState().config.terminalGpuAcceleration,
+    );
 
     xtermRef.current = term;
     fitRef.current = fit;
+    rendererRef.current = renderer;
 
     /*
      * THE lockstep resize. This is the single most important invariant in
@@ -188,6 +150,11 @@ export function SessionView({ data, active }: Props) {
       }
       try {
         term.resize(dims.cols, dims.rows);
+        // New cell grid → drop the GPU glyph atlas so nothing from the old
+        // size bleeds through. This is also what clears a stale (black)
+        // atlas when the tab comes back from display:none, since every
+        // re-show routes through a force-fit. No-op on the DOM renderer.
+        renderer.clearAtlas();
         // Same step, every time: the PTY now matches what's on screen, so
         // Claude's SIGWINCH redraw lands on the exact cell grid xterm is
         // painting.
@@ -359,8 +326,10 @@ export function SessionView({ data, active }: Props) {
       onTermData.dispose();
       ro.disconnect();
       window.clearTimeout(resizeDebounce);
+      renderer.dispose();
       term.dispose();
       xtermRef.current = null;
+      rendererRef.current = null;
       applyFitRef.current = () => false;
     };
   }, [sessionId]); // only re-mount if session id changes (shouldn't happen)

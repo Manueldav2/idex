@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import { useSettings } from "./store/settings";
 import { useAgent } from "./store/agent";
+import { useChat } from "./store/chat";
 import { useFeed } from "./store/feed";
 import { useAutopilot } from "./store/autopilot";
 import { Setup } from "./components/Setup";
@@ -15,12 +16,29 @@ export default function App() {
 
   useEffect(() => {
     const offAgent = useAgent.getState().bindStreams();
+    const offChat = useChat.getState().bind();
     const offFeed = useFeed.getState().bindToAgent();
     const offAutopilot = useAutopilot.getState().bindToAgent();
     return () => {
       offAgent();
+      offChat();
       offFeed();
       offAutopilot();
+    };
+  }, []);
+
+  // With Tauri's native drag-drop disabled (so the composer can receive
+  // HTML5 file drops), a file dropped ANYWHERE else would make the webview
+  // navigate to the file:// URL and blank the app. Swallow the default for
+  // every drag/drop at the window level; the composer's own drop zone still
+  // gets its React onDrop and handles the attachment.
+  useEffect(() => {
+    const prevent = (e: DragEvent) => e.preventDefault();
+    window.addEventListener("dragover", prevent);
+    window.addEventListener("drop", prevent);
+    return () => {
+      window.removeEventListener("dragover", prevent);
+      window.removeEventListener("drop", prevent);
     };
   }, []);
 

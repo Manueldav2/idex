@@ -63,6 +63,13 @@ export default defineConfig({
   // `loader.config` synchronously, skipping its default CDN loader.
   optimizeDeps: {
     include: [
+      // Pre-bundle the Tauri bridge deps. They're loaded via dynamic
+      // import() inside bootstrap() (before React mounts); if Vite has to
+      // discover + optimize them at runtime it triggers a full reload that
+      // can leave the Tauri webview black. Listing them here guarantees
+      // they're bundled at server start.
+      "@tauri-apps/api/core",
+      "@tauri-apps/api/event",
       "@monaco-editor/react",
       "monaco-editor",
       "monaco-editor/esm/vs/editor/editor.worker?worker",

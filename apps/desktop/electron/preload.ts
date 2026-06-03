@@ -6,6 +6,9 @@ import type {
   AgentResize,
   AgentOutputChunk,
   AgentStateEvent,
+  AgentChatSendArgs,
+  AgentChatLine,
+  AgentChatDone,
   AppConfig,
   ExternalAgentLaunchOptions,
   ExternalAgentLaunchResult,
@@ -61,6 +64,22 @@ const api = {
     },
     launchExternal: (opts: ExternalAgentLaunchOptions): Promise<ExternalAgentLaunchResult> =>
       ipcRenderer.invoke(IPC.AGENT_LAUNCH_EXTERNAL, opts),
+    chatSend: (args: AgentChatSendArgs): Promise<void> =>
+      ipcRenderer.invoke(IPC.AGENT_CHAT_SEND, args),
+    chatCancel: (sessionId: string): Promise<void> =>
+      ipcRenderer.invoke(IPC.AGENT_CHAT_CANCEL, sessionId),
+    saveAttachments: (files: { name: string; dataBase64: string }[]): Promise<string[]> =>
+      ipcRenderer.invoke(IPC.AGENT_SAVE_ATTACHMENTS, files),
+    onChat: (cb: (evt: AgentChatLine) => void) => {
+      const handler = (_: unknown, evt: AgentChatLine) => cb(evt);
+      ipcRenderer.on(IPC.AGENT_CHAT_LINE, handler);
+      return () => ipcRenderer.off(IPC.AGENT_CHAT_LINE, handler);
+    },
+    onChatDone: (cb: (evt: AgentChatDone) => void) => {
+      const handler = (_: unknown, evt: AgentChatDone) => cb(evt);
+      ipcRenderer.on(IPC.AGENT_CHAT_DONE, handler);
+      return () => ipcRenderer.off(IPC.AGENT_CHAT_DONE, handler);
+    },
   },
   openExternal: (url: string): Promise<boolean> => ipcRenderer.invoke(IPC.OPEN_EXTERNAL, url),
   workspace: {

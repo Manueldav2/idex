@@ -25,7 +25,8 @@
         "decorations": true,
         "resizable": true,
         "fullscreen": false,
-        "backgroundColor": "#0B0C10"
+        "backgroundColor": "#0B0C10",
+        "dragDropEnabled": false
       }
     ],
     "security": {

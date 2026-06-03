@@ -15,7 +15,8 @@ use parking_lot::Mutex;
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
+use std::process::{Command as StdCommand, Stdio};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter};
 use uuid::Uuid;
@@ -24,6 +25,11 @@ use uuid::Uuid;
 pub struct AgentRegistry {
     sessions: Mutex<HashMap<String, ActiveSession>>,
     app: Mutex<Option<AppHandle>>,
+    /// Running headless-chat child processes, keyed by the logical (idex)
+    /// session id, so a follow-up turn or a cancel can kill the in-flight
+    /// one. Chat mode spawns one short-lived `claude --print` process per
+    /// turn (resume carries context), unlike the long-lived PTY sessions.
+    chat_children: Mutex<HashMap<String, std::process::Child>>,
 }
 
 struct ActiveSession {
@@ -584,6 +590,331 @@ fn friendly_external_label(agent_id: &str, cwd: &str) -> String {
             .join("/"),
     );
     format!("{} · {}", display, short)
+}
+
+/* ────────────────────────────────────────────────────────────── *
+ * Headless chat mode (stream-json)                                 *
+ *                                                                  *
+ * Instead of rendering Claude Code's interactive TUI in an xterm   *
+ * (fragile: ghosting, reflow, resize tears), we run it headless:   *
+ *   claude -p "<text>" --output-format stream-json --verbose ...   *
+ * and pipe the newline-delimited JSON stdout straight to the       *
+ * renderer, which parses it into messages + tool-call cards. No    *
+ * terminal emulator, so there is nothing to ghost or reflow. The   *
+ * Rust side stays a dumb line pump — all parsing is in TS.         *
+ * ────────────────────────────────────────────────────────────── */
+
+#[derive(Deserialize)]
+pub struct ChatSendArgs {
+    /// Logical (idex) session id — stable across turns.
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+    #[serde(rename = "agentId")]
+    pub agent_id: String,
+    pub cwd: Option<String>,
+    /// The agent's own session id from a prior turn, for `--resume`.
+    #[serde(rename = "resumeId")]
+    pub resume_id: Option<String>,
+    pub text: String,
+}
+
+#[derive(Serialize, Clone)]
+struct ChatLine {
+    #[serde(rename = "sessionId")]
+    session_id: String,
+    line: String,
+    stderr: bool,
+}
+
+#[derive(Serialize, Clone)]
+struct ChatDone {
+    #[serde(rename = "sessionId")]
+    session_id: String,
+    code: Option<i32>,
+}
+
+/// Build the headless invocation per agent. Both Claude Code and Codex
+/// stream newline-delimited JSON (different schemas — parsed in the
+/// renderer). One process per turn; the prior turn's session/thread id is
+/// passed back for resume so context carries across turns.
+fn chat_command(agent_id: &str, resume_id: Option<&str>, text: &str) -> (String, Vec<String>) {
+    match agent_id {
+        "codex" => {
+            // codex exec --json emits JSONL (thread.started / item.* /
+            // turn.completed). Resume continues the same thread.
+            let mut args = vec!["exec".to_string()];
+            if let Some(id) = resume_id {
+                if !id.is_empty() {
+                    args.push("resume".to_string());
+                    args.push(id.to_string());
+                }
+            }
+            args.push("--json".to_string());
+            args.push("--dangerously-bypass-approvals-and-sandbox".to_string());
+            args.push("--skip-git-repo-check".to_string());
+            // `--` so a prompt that starts with '-' isn't read as a flag.
+            args.push("--".to_string());
+            args.push(text.to_string());
+            ("codex".to_string(), args)
+        }
+        // claude-code (and any other agent) → Claude Code stream-json.
+        _ => {
+            let mut args = vec![
+                "-p".to_string(),
+                text.to_string(),
+                "--output-format".to_string(),
+                "stream-json".to_string(),
+                "--verbose".to_string(),
+                "--include-partial-messages".to_string(),
+                "--dangerously-skip-permissions".to_string(),
+            ];
+            if let Some(id) = resume_id {
+                if !id.is_empty() {
+                    args.push("--resume".to_string());
+                    args.push(id.to_string());
+                }
+            }
+            ("claude".to_string(), args)
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn agent_chat_send(args: ChatSendArgs) -> Result<(), String> {
+    let cwd = args.cwd.filter(|s| !s.is_empty()).unwrap_or_else(home);
+    let (cmd, cmd_args) = chat_command(&args.agent_id, args.resume_id.as_deref(), &args.text);
+
+    // Kill any in-flight turn for this session before starting a new one.
+    if let Some(mut prev) = REG.chat_children.lock().remove(&args.session_id) {
+        let _ = prev.kill();
+    }
+
+    // Launch Services strips PATH for GUI apps, so `claude` isn't found
+    // without the same augmentation the PTY path uses.
+    let path_var = std::env::var("PATH").unwrap_or_default();
+    let augmented_path = format!("{}:{}", extra_paths().join(":"), path_var);
+
+    let mut child = match StdCommand::new(&cmd)
+        .args(&cmd_args)
+        .current_dir(&cwd)
+        .env("PATH", &augmented_path)
+        .env("FORCE_COLOR", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return Err(format!(
+                "Failed to spawn '{}': {}. Is it installed and on PATH?",
+                cmd, e
+            ));
+        }
+    };
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    if let Some(app) = REG.app.lock().clone() {
+        let _ = app.emit(
+            "agent:state",
+            StateEvent {
+                session_id: args.session_id.clone(),
+                state: "generating".to_string(),
+            },
+        );
+    }
+
+    REG.chat_children.lock().insert(args.session_id.clone(), child);
+
+    // stdout reader — pump each NDJSON line to the renderer.
+    let app_out = REG.app.lock().clone();
+    let sid_out = args.session_id.clone();
+    if let Some(out) = stdout {
+        std::thread::spawn(move || {
+            let reader = std::io::BufReader::new(out);
+            for line in reader.lines().map_while(Result::ok) {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                if let Some(app) = &app_out {
+                    let _ = app.emit(
+                        "agent:chat",
+                        ChatLine {
+                            session_id: sid_out.clone(),
+                            line,
+                            stderr: false,
+                        },
+                    );
+                }
+            }
+            // stdout closed → the turn finished. Reap the child OUTSIDE the
+            // lock (remove first, then wait) so a slow exit can't deadlock
+            // a concurrent send/cancel.
+            let child_opt = REG.chat_children.lock().remove(&sid_out);
+            let code = child_opt
+                .and_then(|mut c| c.wait().ok())
+                .and_then(|s| s.code());
+            if let Some(app) = &app_out {
+                let _ = app.emit(
+                    "agent:chat:done",
+                    ChatDone {
+                        session_id: sid_out.clone(),
+                        code,
+                    },
+                );
+                let _ = app.emit(
+                    "agent:state",
+                    StateEvent {
+                        session_id: sid_out.clone(),
+                        state: "done".to_string(),
+                    },
+                );
+            }
+        });
+    }
+
+    // stderr reader — surface launch/runtime errors as flagged chat lines.
+    let app_err = REG.app.lock().clone();
+    let sid_err = args.session_id.clone();
+    if let Some(err) = stderr {
+        std::thread::spawn(move || {
+            let reader = std::io::BufReader::new(err);
+            for line in reader.lines().map_while(Result::ok) {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                if let Some(app) = &app_err {
+                    let _ = app.emit(
+                        "agent:chat",
+                        ChatLine {
+                            session_id: sid_err.clone(),
+                            line,
+                            stderr: true,
+                        },
+                    );
+                }
+            }
+        });
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn agent_chat_cancel(session_id: String) -> Result<(), String> {
+    if let Some(mut child) = REG.chat_children.lock().remove(&session_id) {
+        let _ = child.kill();
+    }
+    if let Some(app) = REG.app.lock().clone() {
+        let _ = app.emit(
+            "agent:state",
+            StateEvent {
+                session_id,
+                state: "done".to_string(),
+            },
+        );
+    }
+    Ok(())
+}
+
+/* ────────────────────────────────────────────────────────────── *
+ * Chat attachments (images)                                        *
+ *                                                                  *
+ * The renderer can't write binary files to disk on its own, so it  *
+ * hands us base64-encoded image bytes and we persist them to a     *
+ * temp dir. We return absolute paths, which the renderer folds     *
+ * into the prompt ("read these images with the Read tool") so any  *
+ * agent that can open a file can see the picture — no agent-       *
+ * specific multimodal wire format required.                        *
+ * ────────────────────────────────────────────────────────────── */
+
+#[derive(Deserialize)]
+pub struct AttachmentIn {
+    /// Original filename (best-effort; sanitized before use).
+    pub name: String,
+    /// Raw base64 payload — NO `data:image/png;base64,` prefix (the
+    /// renderer strips it before sending).
+    #[serde(rename = "dataBase64")]
+    pub data_base64: String,
+}
+
+/// Persist pasted/dropped/attached images to a temp dir and hand back
+/// their absolute paths. One file per attachment; collisions avoided
+/// with a per-file UUID prefix.
+#[tauri::command]
+pub async fn agent_save_attachments(files: Vec<AttachmentIn>) -> Result<Vec<String>, String> {
+    let dir = std::env::temp_dir().join("idex-attachments");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create attachment dir: {e}"))?;
+
+    let mut paths = Vec::with_capacity(files.len());
+    for f in files {
+        let bytes = base64_decode(f.data_base64.trim())
+            .ok_or_else(|| "attachment is not valid base64".to_string())?;
+        let safe = sanitize_filename(&f.name);
+        let fname = format!("{}-{}", Uuid::new_v4(), safe);
+        let path = dir.join(&fname);
+        std::fs::write(&path, &bytes).map_err(|e| format!("write attachment: {e}"))?;
+        paths.push(path.to_string_lossy().to_string());
+    }
+    Ok(paths)
+}
+
+/// Keep filenames boring and filesystem-safe: alnum, dot, dash, and
+/// underscore survive; everything else becomes `_`. Falls back to a
+/// generic name so we never write a zero-length filename.
+fn sanitize_filename(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let cleaned: String = base
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+        .collect();
+    let trimmed = cleaned.trim_matches('.').to_string();
+    if trimmed.is_empty() { "image.png".to_string() } else { trimmed }
+}
+
+/// Minimal, dependency-free standard-base64 decoder (RFC 4648).
+/// Ignores ASCII whitespace; tolerates missing/partial `=` padding.
+/// Returns `None` on any invalid (non-alphabet, non-`=`) byte.
+fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+
+    let mut out = Vec::with_capacity(input.len() / 4 * 3);
+    let mut quad = [0u8; 4];
+    let mut n = 0usize;
+    for &c in input.as_bytes() {
+        if c == b'=' || c.is_ascii_whitespace() {
+            continue;
+        }
+        quad[n] = val(c)?;
+        n += 1;
+        if n == 4 {
+            out.push((quad[0] << 2) | (quad[1] >> 4));
+            out.push((quad[1] << 4) | (quad[2] >> 2));
+            out.push((quad[2] << 6) | quad[3]);
+            n = 0;
+        }
+    }
+    match n {
+        0 => {}
+        2 => out.push((quad[0] << 2) | (quad[1] >> 4)),
+        3 => {
+            out.push((quad[0] << 2) | (quad[1] >> 4));
+            out.push((quad[1] << 4) | (quad[2] >> 2));
+        }
+        _ => return None, // a lone leftover sextet can't form a byte
+    }
+    Some(out)
 }
 
 #[tauri::command]

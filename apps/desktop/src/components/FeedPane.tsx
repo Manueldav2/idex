@@ -66,6 +66,9 @@ export function FeedPane() {
 
   // Count source-origin mix for the curator indicator.
   const sourceMix = countSources(cards);
+  // Real "who to follow" — the top distinct social authors actually in the
+  // feed, instead of the old hardcoded @anthropic/@openai/@idex stubs.
+  const followSuggestions = deriveFollows(cards);
 
   if (!config.feedEnabled) {
     return (
@@ -229,6 +232,7 @@ export function FeedPane() {
                 isLoading={isLoading}
                 mix={sourceMix}
                 total={cards.length}
+                follows={followSuggestions}
                 onCollapse={() => setState("peek")}
               />
             </div>
@@ -274,6 +278,36 @@ function XTab({
       )}
     </button>
   );
+}
+
+interface FollowItem {
+  name: string;
+  handle: string;
+  avatarUrl?: string;
+  isBsky: boolean;
+}
+
+/** Top distinct social authors actually present in the curated feed. */
+function deriveFollows(cards: import("@idex/types").Card[]): FollowItem[] {
+  const seen = new Set<string>();
+  const out: FollowItem[] = [];
+  for (const c of cards) {
+    if (c.source !== "twitter" && c.source !== "x" && c.source !== "bluesky") continue;
+    const a = c.fallback?.author;
+    if (!a?.handle) continue;
+    const handle = a.handle.replace(/^@/, "");
+    const key = handle.toLowerCase();
+    if (!handle || seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      name: a.name || handle,
+      handle,
+      avatarUrl: a.avatarUrl,
+      isBsky: handle.includes("."),
+    });
+    if (out.length >= 3) break;
+  }
+  return out;
 }
 
 function countSources(cards: import("@idex/types").Card[]) {
@@ -493,11 +527,13 @@ function XRightRail({
   isLoading,
   mix,
   total,
+  follows,
   onCollapse,
 }: {
   isLoading: boolean;
   mix: { hn: number; reddit: number; starter: number; other: number };
   total: number;
+  follows: FollowItem[];
   onCollapse: () => void;
 }) {
   return (
@@ -555,9 +591,13 @@ function XRightRail({
         <h2 className="px-4 pb-2 pt-3 text-[20px] font-extrabold leading-6">
           Who to follow
         </h2>
-        <FollowRow name="Claude Code" handle="@anthropic" />
-        <FollowRow name="OpenAI Codex" handle="@openai" />
-        <FollowRow name="IDEX" handle="@idex" />
+        {follows.length > 0 ? (
+          follows.map((f) => <FollowRow key={f.handle} follow={f} />)
+        ) : (
+          <p className="px-4 pb-3 text-[13px]" style={{ color: X_MUTED }}>
+            Accounts from your feed will show up here.
+          </p>
+        )}
       </section>
     </aside>
   );
@@ -587,30 +627,46 @@ function TrendRow({
   );
 }
 
-function FollowRow({ name, handle }: { name: string; handle: string }) {
-  const cleanHandle = handle.replace(/^@/, "");
+function FollowRow({ follow }: { follow: FollowItem }) {
+  // Bluesky handles (e.g. simonw.bsky.social) link to bsky.app; bare
+  // handles to x.com. Avatar uses the real one when the source gave us it.
+  const profileUrl = follow.isBsky
+    ? `https://bsky.app/profile/${follow.handle}`
+    : `https://x.com/${follow.handle}`;
+  const open = () => void window.idex.openExternal(profileUrl);
+  const displayHandle = follow.isBsky ? `@${follow.handle.split(".")[0]}` : `@${follow.handle}`;
   return (
     <button
-      onClick={() => void window.idex.openExternal(`https://x.com/${cleanHandle}`)}
+      onClick={open}
       className="press-feedback flex w-full items-center gap-3 px-4 py-3 text-left transition-colors hover:bg-white/[0.03]"
-      title={`Open ${handle} on X`}
+      title={`Open ${follow.name}`}
     >
-      <div className="flex size-10 shrink-0 items-center justify-center rounded-full bg-white text-[15px] font-black text-black">
-        {name[0]}
-      </div>
+      {follow.avatarUrl ? (
+        <img
+          src={follow.avatarUrl}
+          alt=""
+          className="size-10 shrink-0 rounded-full bg-black object-cover"
+          loading="lazy"
+          draggable={false}
+        />
+      ) : (
+        <div className="flex size-10 shrink-0 items-center justify-center rounded-full bg-white text-[15px] font-black text-black">
+          {follow.name[0]?.toUpperCase() ?? "?"}
+        </div>
+      )}
       <div className="min-w-0 flex-1">
         <div className="truncate text-[15px] font-bold leading-5" style={{ color: X_TEXT }}>
-          {name}
+          {follow.name}
         </div>
         <div className="truncate text-[15px] leading-5" style={{ color: X_MUTED }}>
-          {handle}
+          {displayHandle}
         </div>
       </div>
       <span
         className="rounded-full bg-white px-4 py-1.5 text-[14px] font-bold text-black"
         onClick={(e) => {
           e.stopPropagation();
-          void window.idex.openExternal(`https://x.com/${cleanHandle}`);
+          open();
         }}
       >
         Follow

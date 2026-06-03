@@ -1,4 +1,4 @@
-import type { Card } from "@idex/types";
+import type { Card, CardMedia } from "@idex/types";
 
 /**
  * Live X (Twitter) search via v2 API.
@@ -37,15 +37,62 @@ interface XUser {
   username: string;
   name: string;
   profile_image_url?: string;
+  verified?: boolean;
+}
+
+interface XMediaVariant {
+  bit_rate?: number;
+  content_type: string;
+  url: string;
 }
 
 interface XMedia {
   media_key: string;
-  type: string;
+  type: string; // photo | video | animated_gif
   url?: string;
   preview_image_url?: string;
   width?: number;
   height?: number;
+  variants?: XMediaVariant[];
+}
+
+/** Pick the highest-bitrate mp4 variant for a video/gif tweet. */
+function bestMp4(variants?: XMediaVariant[]): string | undefined {
+  if (!variants?.length) return undefined;
+  return variants
+    .filter((v) => v.content_type === "video/mp4" && v.url)
+    .sort((a, b) => (b.bit_rate ?? 0) - (a.bit_rate ?? 0))[0]?.url;
+}
+
+/** Map a tweet's attachments to renderable card media (photos + video + gif). */
+function extractXMedia(
+  t: XTweet,
+  media: Map<string, XMedia>,
+  handle: string,
+): CardMedia[] {
+  const out: CardMedia[] = [];
+  for (const key of t.attachments?.media_keys ?? []) {
+    const m = media.get(key);
+    if (!m) continue;
+    if (m.type === "photo") {
+      if (m.url) {
+        out.push({ kind: "image", url: m.url, alt: `Image by ${handle}`, width: m.width, height: m.height });
+      }
+    } else if (m.type === "video" || m.type === "animated_gif") {
+      out.push({
+        kind: m.type === "animated_gif" ? "gif" : "video",
+        // v2 only returns the mp4 when media.fields=variants is requested;
+        // when absent we still have preview_image_url, so the card renders
+        // the poster with a play affordance rather than nothing.
+        url: bestMp4(m.variants) ?? "",
+        poster: m.preview_image_url,
+        alt: `Video by ${handle}`,
+        width: m.width,
+        height: m.height,
+      });
+    }
+  }
+  return out;
 }
 
 const BASE = "https://api.x.com/2/tweets/search/recent";
@@ -72,8 +119,8 @@ export async function searchX(
     `&max_results=${Math.min(Math.max(count, 10), 100)}` +
     `&tweet.fields=${encodeURIComponent("id,text,author_id,created_at,public_metrics,attachments")}` +
     `&expansions=${encodeURIComponent("author_id,attachments.media_keys")}` +
-    `&user.fields=${encodeURIComponent("id,username,name,profile_image_url")}` +
-    `&media.fields=${encodeURIComponent("media_key,type,url,preview_image_url,width,height")}`;
+    `&user.fields=${encodeURIComponent("id,username,name,profile_image_url,verified")}` +
+    `&media.fields=${encodeURIComponent("media_key,type,url,preview_image_url,width,height,variants")}`;
 
   try {
     const res = await fetch(url, {
@@ -119,13 +166,10 @@ function tweetToCard(
     0.3 + Math.log10(engagement + 10) / 6 + recencyBoost * 0.15,
   );
 
-  const mediaKey = t.attachments?.media_keys?.[0];
-  const m = mediaKey ? media.get(mediaKey) : undefined;
-  const imageUrl = m?.url ?? m?.preview_image_url;
-
   const name = u?.name ?? "Anonymous";
   const handle = u?.username ? `@${u.username}` : "@unknown";
   const link = `https://x.com/${u?.username ?? "i"}/status/${t.id}`;
+  const cardMedia = extractXMedia(t, media, handle);
 
   return {
     id: `x-${t.id}`,
@@ -136,20 +180,17 @@ function tweetToCard(
       text: t.text,
       author: { name, handle, avatarUrl: u?.profile_image_url },
       createdAt: t.created_at,
-      media: imageUrl
-        ? [
-            {
-              kind: "image",
-              url: imageUrl,
-              alt: `Image by ${handle}`,
-              width: m?.width,
-              height: m?.height,
-            },
-          ]
-        : [],
+      media: cardMedia,
     },
     relevanceReason: `X match for "${query}"`,
     score,
     fetchedAt: Date.now(),
+    metrics: {
+      likes: pm.like_count,
+      retweets: pm.retweet_count,
+      replies: pm.reply_count,
+      views: pm.impression_count,
+    },
+    verified: u?.verified,
   };
 }

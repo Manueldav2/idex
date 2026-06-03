@@ -11,6 +11,9 @@
  */
 
 import type {
+  AgentChatDone,
+  AgentChatLine,
+  AgentChatSendArgs,
   AgentInput,
   AgentOutputChunk,
   AgentResize,
@@ -40,6 +43,30 @@ export async function installTauriBridge(): Promise<void> {
   const { invoke } = await import("@tauri-apps/api/core");
   const { listen } = await import("@tauri-apps/api/event");
 
+  /**
+   * Subscribe to a Tauri event with a cleanup that works even when the
+   * caller unsubscribes BEFORE `listen()`'s promise resolves. The naive
+   * pattern (set `unsub` in `.then`, call it in cleanup) leaks under React
+   * StrictMode: mount → cleanup runs while `unsub` is still null → no-op →
+   * mount again → TWO live listeners → every event fires twice (which
+   * duplicated chat messages and terminal output). The `cancelled` flag
+   * fixes it: if cleanup ran first, the listener is torn down the instant
+   * it attaches.
+   */
+  function subscribe<T>(event: string, cb: (payload: T) => void): () => void {
+    let off: (() => void) | null = null;
+    let cancelled = false;
+    void listen<T>(event, (e) => cb(e.payload)).then((unlisten) => {
+      if (cancelled) unlisten();
+      else off = unlisten;
+    });
+    return () => {
+      cancelled = true;
+      off?.();
+      off = null;
+    };
+  }
+
   const idex: Window["idex"] = {
     config: {
       get: () => invoke<AppConfig>("get_config"),
@@ -68,31 +95,25 @@ export async function installTauriBridge(): Promise<void> {
           error: e instanceof Error ? e.message : String(e),
         })),
       onOutput(cb) {
-        let unsub: (() => void) | null = null;
-        void listen<AgentOutputChunk>("agent:output", (event) => cb(event.payload)).then(
-          (off) => {
-            unsub = off;
-          },
-        );
-        return () => {
-          unsub?.();
-          unsub = null;
-        };
+        return subscribe<AgentOutputChunk>("agent:output", cb);
       },
       onState(cb) {
-        let unsub: (() => void) | null = null;
-        void listen<AgentStateEvent>("agent:state", (event) => cb(event.payload)).then(
-          (off) => {
-            unsub = off;
-          },
-        );
-        return () => {
-          unsub?.();
-          unsub = null;
-        };
+        return subscribe<AgentStateEvent>("agent:state", cb);
       },
       launchExternal: (opts: ExternalAgentLaunchOptions) =>
         invoke<ExternalAgentLaunchResult>("agent_launch_external", { opts }),
+      chatSend: (args: AgentChatSendArgs) =>
+        invoke<void>("agent_chat_send", { args }),
+      saveAttachments: (files: { name: string; dataBase64: string }[]) =>
+        invoke<string[]>("agent_save_attachments", { files }),
+      chatCancel: (sessionId: string) =>
+        invoke<void>("agent_chat_cancel", { sessionId }),
+      onChat(cb) {
+        return subscribe<AgentChatLine>("agent:chat", cb);
+      },
+      onChatDone(cb) {
+        return subscribe<AgentChatDone>("agent:chat:done", cb);
+      },
     },
     openExternal: (url: string) => invoke<boolean>("open_external", { url }),
     workspace: {

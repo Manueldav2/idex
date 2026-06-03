@@ -4,6 +4,9 @@ import type {
   AgentResize,
   AgentOutputChunk,
   AgentStateEvent,
+  AgentChatSendArgs,
+  AgentChatLine,
+  AgentChatDone,
   AppConfig,
   ExternalAgentLaunchOptions,
   ExternalAgentLaunchResult,
@@ -50,6 +53,22 @@ declare global {
         onOutput: (cb: (chunk: AgentOutputChunk) => void) => () => void;
         onState: (cb: (event: AgentStateEvent) => void) => () => void;
         launchExternal: (opts: ExternalAgentLaunchOptions) => Promise<ExternalAgentLaunchResult>;
+        /** Headless chat: send a turn (spawns `claude --print stream-json`). */
+        chatSend: (args: AgentChatSendArgs) => Promise<void>;
+        /**
+         * Persist pasted/dropped images to a temp dir and return their
+         * absolute paths, so a chat turn can reference them by path.
+         * `dataBase64` is the raw base64 payload (no data-URL prefix).
+         */
+        saveAttachments: (
+          files: { name: string; dataBase64: string }[],
+        ) => Promise<string[]>;
+        /** Cancel the in-flight chat turn for a session. */
+        chatCancel: (sessionId: string) => Promise<void>;
+        /** Raw NDJSON stdout/stderr lines from the chat process. */
+        onChat: (cb: (evt: AgentChatLine) => void) => () => void;
+        /** Fires when a chat turn's process exits. */
+        onChatDone: (cb: (evt: AgentChatDone) => void) => () => void;
       };
       openExternal: (url: string) => Promise<boolean>;
       workspace: {

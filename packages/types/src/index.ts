@@ -23,6 +23,13 @@ export interface AgentSpawnOptions {
   label?: string;
 }
 
+/**
+ * How a session is surfaced. "terminal" = the legacy embedded xterm (PTY).
+ * "chat" = the headless stream-json renderer (messages + tool-call cards),
+ * which has no terminal emulator and therefore no rendering fragility.
+ */
+export type SessionMode = "terminal" | "chat";
+
 export interface Session {
   id: string;
   agentId: AgentId;
@@ -30,6 +37,8 @@ export interface Session {
   label: string;
   state: AgentState;
   createdAt: number;
+  /** Defaults to "terminal" for back-compat; chat sessions set "chat". */
+  mode?: SessionMode;
 }
 
 export interface AgentInput {
@@ -81,7 +90,42 @@ export type ContextEvent =
   | { kind: "user_input"; text: string; ts: number }
   | { kind: "agent_chunk"; text: string; ts: number }
   | { kind: "agent_done"; text: string; ts: number }
-  | { kind: "agent_error"; error: string; ts: number };
+  | { kind: "agent_error"; error: string; ts: number }
+  /**
+   * A tool the agent actually invoked — the strongest possible signal of
+   * what it's *doing* (files read, web searches, commands). `tool` is the
+   * tool name (Read/Bash/WebSearch/Grep/Edit…); `detail` summarises the
+   * input (path, query, command). The curator weights these heavily.
+   */
+  | { kind: "agent_tool"; tool: string; detail: string; ts: number };
+
+/* ────────────────────────────────────────────────────────────── *
+ * Headless chat streaming (stream-json) — raw line transport.     *
+ * The Rust side emits one event per NDJSON stdout line; the        *
+ * renderer parses Claude Code's stream-json into messages + tools. *
+ * ────────────────────────────────────────────────────────────── */
+
+export interface AgentChatSendArgs {
+  /** Logical (idex) session id — stable across turns. */
+  sessionId: string;
+  agentId: AgentId;
+  cwd?: string;
+  /** The agent's own session id from a prior turn, for --resume. */
+  resumeId?: string;
+  text: string;
+}
+
+export interface AgentChatLine {
+  sessionId: string;
+  /** One raw NDJSON line from the agent CLI's stdout (or stderr). */
+  line: string;
+  stderr: boolean;
+}
+
+export interface AgentChatDone {
+  sessionId: string;
+  code: number | null;
+}
 
 /**
  * IPC channel names. Keep these as a single source of truth
@@ -130,6 +174,17 @@ export const IPC = {
   PROJECTS_CREATE_FOLDER: "projects:create-folder",
   COMPOSIO_CONNECT_X: "composio:connect-x",
   COMPOSIO_STATUS: "composio:status",
+  /**
+   * Headless chat (stream-json). Send/cancel a turn + persist attachments
+   * (invoke), and the two streaming events the main process pushes back.
+   * Implemented by electron/agent-chat.ts. The event channel names match
+   * the Tauri bridge so store/chat.ts is backend-agnostic.
+   */
+  AGENT_CHAT_SEND: "agent:chat:send",
+  AGENT_CHAT_CANCEL: "agent:chat:cancel",
+  AGENT_SAVE_ATTACHMENTS: "agent:save-attachments",
+  AGENT_CHAT_LINE: "agent:chat",
+  AGENT_CHAT_DONE: "agent:chat:done",
 } as const;
 
 export type IpcChannel = (typeof IPC)[keyof typeof IPC];
@@ -139,8 +194,16 @@ export type IpcChannel = (typeof IPC)[keyof typeof IPC];
  * ────────────────────────────────────────────────────────────── */
 
 export interface CardMedia {
-  kind: "image" | "video";
+  kind: "image" | "video" | "gif";
+  /**
+   * For images: the image URL. For video/gif: the playable source
+   * (mp4 or HLS .m3u8 — WebKit plays both natively in <video>). May be
+   * empty for a video we only have a poster for, in which case the card
+   * renders the poster with a play affordance.
+   */
   url: string;
+  /** Poster/thumbnail frame for video/gif (and optional preview for images). */
+  poster?: string;
   alt?: string;
   width?: number;
   height?: number;
@@ -166,6 +229,21 @@ export interface CardFallback {
   createdAt: string;
 }
 
+/**
+ * Real engagement numbers when the source returns them. Card.tsx uses
+ * these to render the action bar — replies / retweets / likes / views —
+ * with the actual values rather than derived guesses. Sources that don't
+ * expose all of them (HN gives points; Reddit gives score + comments;
+ * Bluesky gives like/repost/reply but no view) leave the unknown fields
+ * undefined, and the renderer hides the number while keeping the icon.
+ */
+export interface CardMetrics {
+  likes?: number;
+  retweets?: number;
+  replies?: number;
+  views?: number;
+}
+
 export interface Card {
   id: string;
   source: "twitter" | "starter" | "ad" | "hackernews" | "reddit" | "bluesky" | "x";
@@ -179,6 +257,10 @@ export interface Card {
   /** ms epoch */
   fetchedAt: number;
   isAd?: boolean;
+  /** Real engagement counts from the source. Optional per-field. */
+  metrics?: CardMetrics;
+  /** Verified badge — populated from Twitter user.verified when present. */
+  verified?: boolean;
 }
 
 /* ────────────────────────────────────────── *
@@ -249,6 +331,18 @@ export interface AppConfig {
   xBearerToken: string | null;
   /** Opt-in anonymised telemetry for card impressions / thumbs. */
   curatorTelemetryEnabled: boolean;
+  /**
+   * Which surface new agent sessions open in. "terminal" = the embedded
+   * xterm that renders the agent's full TUI (the default); "chat" = the
+   * headless stream-json renderer (messages + tool-call cards).
+   */
+  agentSurface: SessionMode;
+  /**
+   * Use the GPU (WebGL) terminal renderer instead of the default DOM
+   * renderer. DOM is the proven-correct default (no ghosting, never a black
+   * canvas); enable this only for extra throughput on very heavy output.
+   */
+  terminalGpuAcceleration: boolean;
 }
 
 export const DEFAULT_APP_CONFIG: AppConfig = {
@@ -267,6 +361,8 @@ export const DEFAULT_APP_CONFIG: AppConfig = {
   recentProjects: [],
   xBearerToken: null,
   curatorTelemetryEnabled: false,
+  agentSurface: "terminal",
+  terminalGpuAcceleration: false,
 };
 
 /* ────────────────────────────────────────── *

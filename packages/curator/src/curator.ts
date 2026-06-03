@@ -1,5 +1,7 @@
 import type { Card, ContextEvent } from "@idex/types";
 import type { CuratorInput, CuratorPlan } from "./types.js";
+import type { TopicPreferences } from "./preferences.js";
+import { applyPreferences } from "./rank.js";
 import { getStarterCards } from "./starter-feed.js";
 import { searchHackerNews } from "./hn.js";
 import { searchReddit } from "./reddit.js";
@@ -501,6 +503,13 @@ export interface CurateLiveOptions {
    * both `composioApiKey` and `composioConnectedAccountId` are set.
    */
   credentials?: CuratorCredentials;
+  /**
+   * The user's accumulated topic preferences (thumbs / more-less / mute,
+   * from preferences.ts). When provided, the final feed is personalised:
+   * muted topics are dropped and boosted topics float up. Absent = the
+   * feed is ranked purely by relevance/source/media (original behaviour).
+   */
+  preferences?: TopicPreferences;
 }
 
 /**
@@ -551,11 +560,14 @@ export async function curateLive(
     }
   }
 
-  // Starter feed always contributes as a backstop — ranked low so live hits
-  // push it to the bottom of the feed.
+  // Starter feed contributes as real-tweet-shaped depth. When live X/
+  // Bluesky results are sparse (niche queries, no X token), these
+  // hand-authored cards keep the timeline feeling like X rather than
+  // collapsing onto HN. They're ranked by source weight, not dumped at
+  // the bottom, so pull a healthy batch.
   const fallback = getStarterCards({
     topics: [...plan.directTopics, ...plan.adjacentTopics],
-    count: 10,
+    count: 30,
   });
 
   // Agent-driven query planner (natural-phrase X queries, intent-vector
@@ -679,37 +691,109 @@ export async function curateLive(
     return true;
   });
 
-  // Light source-balancing: interleave sources so the feed doesn't look
-  // like 20 tweets followed by 20 HN items.
-  const bySrc = new Map<Card["source"], Card[]>();
-  for (const c of liveUnique) {
-    const bucket = bySrc.get(c.source) ?? [];
-    bucket.push(c);
-    bySrc.set(c.source, bucket);
-  }
-  for (const bucket of bySrc.values()) bucket.sort((a, b) => b.score - a.score);
-  const buckets = Array.from(bySrc.values());
-  const interleaved: Card[] = [];
-  let idx = 0;
-  while (interleaved.length < liveUnique.length) {
-    let anyTaken = false;
-    for (const b of buckets) {
-      const c = b[idx];
-      if (c) {
-        interleaved.push(c);
-        anyTaken = true;
-      }
-    }
-    if (!anyTaken) break;
-    idx += 1;
-  }
+  // Rank for the X feel, don't just interleave evenly. The feed used to be
+  // ~80% Hacker News rendered as fake tweets (Ask HN / Show HN with absurd
+  // timestamps) because HN returns the most hits. Three levers fix that:
+  //   1. Source weight — real X-shaped social posts (x, bluesky) rank above
+  //      link aggregators (reddit), which rank above HN text. Starter cards
+  //      are hand-authored real-tweet-shaped content, so they outrank HN too.
+  //   2. Media weight — X is a visual medium; posts with video/images float
+  //      up so the timeline isn't a wall of text.
+  //   3. A hard cap on HN so it can NEVER dominate again.
+  const SOURCE_WEIGHT: Record<Card["source"], number> = {
+    x: 0.6,
+    twitter: 0.45, // bluesky currently maps to twitter-style
+    bluesky: 0.45,
+    starter: 0.18,
+    reddit: 0.05,
+    hackernews: -0.25,
+    ad: 0,
+  };
+  const mediaWeight = (c: Card): number => {
+    const ms = c.fallback?.media ?? [];
+    if (ms.some((m) => m.kind === "video" || m.kind === "gif")) return 0.4;
+    if (ms.some((m) => m.kind === "image")) return 0.25;
+    return 0;
+  };
+  const rankOf = (c: Card): number =>
+    c.score + (SOURCE_WEIGHT[c.source] ?? 0) + mediaWeight(c);
 
-  // Final feed: interleaved live on top, starter cards as the tail so a
-  // user who scrolls to the bottom still has something.
-  const combined = filterBrandCollisions([...interleaved, ...fallback]).slice(0, limit);
+  // ── Relevance gate (the fix for the doomer/politics/junk feed) ──
+  //
+  // Social search is token-AND + viral-biased: "langgraph performance"
+  // returns whatever viral AI-discourse/politics tweet merely contains
+  // "ai"/"tool"/"token". So we require a live card to actually mention a
+  // SPECIFIC subject the user is working on — a framework/product/stack
+  // term — not a generic AI word. Starter cards are the curated dev
+  // backstop and are exempt (they fill the tail when live is sparse).
+  const GENERIC = new Set([
+    "ai", "agent", "agents", "agentic", "tool", "tools", "llm", "llms",
+    "token", "tokens", "app", "apps", "code", "coding", "model", "models",
+    "api", "dev", "build", "building", "data", "prompt", "prompts",
+    "software", "tech", "startup", "feature", "features", "thing", "stuff",
+  ]);
+  // Anchor on the GOAL's stack + canonical domain only — these are the
+  // reliable, specific subject terms deriveGoal already cleaned. Using the
+  // raw directTopics/adjacent token soup would re-admit noise words
+  // ("keeps", "looping") that match anything.
+  const domainWords = (plan.goal?.domain ?? "").toLowerCase().split(/\s+/);
+  const anchors = Array.from(
+    new Set(
+      [...(plan.goal?.stack ?? []), ...domainWords].map((t) =>
+        t.toLowerCase().trim(),
+      ),
+    ),
+  ).filter((t) => t.length >= 3 && !GENERIC.has(t));
+
+  const hasAnchor = (c: Card): boolean => {
+    if (anchors.length === 0) return true; // nothing specific to anchor on
+    const hay = (c.fallback?.text ?? "").toLowerCase();
+    return anchors.some((a) => hay.includes(a));
+  };
+  // Drop no-signal junk ("ok", "lol lmao even") unless it carries media.
+  const isJunk = (c: Card): boolean => {
+    const txt = (c.fallback?.text ?? "").trim();
+    const hasMedia = (c.fallback?.media?.length ?? 0) > 0;
+    return txt.length < 40 && !hasMedia;
+  };
+
+  const liveRanked = liveUnique
+    .filter((c) => !isJunk(c))
+    .filter(hasAnchor)
+    .sort((a, b) => rankOf(b) - rankOf(a));
+
+  // Per-author cap so one person's 45-part build-log thread can't flood.
+  const authorSeen = new Map<string, number>();
+  const liveCapped = liveRanked.filter((c) => {
+    const h = (c.fallback?.author?.handle ?? "").toLowerCase();
+    const n = (authorSeen.get(h) ?? 0) + 1;
+    authorSeen.set(h, n);
+    return n <= 2;
+  });
+
+  // Hard HN cap (≤12% of the feed, min 3).
+  const HN_CAP = Math.max(3, Math.ceil(limit * 0.12));
+  let hnCount = 0;
+  const hnCapped = liveCapped.filter((c) => {
+    if (c.source !== "hackernews") return true;
+    hnCount += 1;
+    return hnCount <= HN_CAP;
+  });
+
+  // Relevant live content on top; starter cards (curated dev backstop) fill
+  // the tail. A shorter, on-topic feed beats a long off-topic one.
+  const ranked = filterBrandCollisions([...hnCapped, ...fallback]);
+
+  // Personalisation pass: when we have the user's preferences, drop muted
+  // topics and re-rank by learned boosts BEFORE the final cap, so feedback
+  // can pull a boosted card into the visible window. Without preferences the
+  // behaviour is unchanged (relevance/source/media ranking, then cap).
+  const combined = opts.preferences
+    ? applyPreferences(ranked, opts.preferences, { limit })
+    : ranked.slice(0, limit);
 
   return {
     plan,
-    cards: combined.length > 0 ? combined : fallback,
+    cards: combined.length > 0 ? combined : fallback.slice(0, limit),
   };
 }

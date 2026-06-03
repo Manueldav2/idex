@@ -46,6 +46,7 @@ export function Settings({
   const [composioStored, setComposioStored] = useState(false);
   const [composioAuthConfig, setComposioAuthConfig] = useState("");
   const [composioAuthConfigStored, setComposioAuthConfigStored] = useState(false);
+  const [xBearerToken, setXBearerToken] = useState("");
   const [status, setStatus] = useState<ComposioStatusResult | null>(null);
   const [connecting, setConnecting] = useState(false);
   const [connectError, setConnectError] = useState<string | null>(null);
@@ -96,6 +97,16 @@ export function Settings({
     await ipc().keychain.set(KEYCHAIN_KEY.COMPOSIO_AUTH_CONFIG_ID, v);
     setComposioAuthConfig("");
     setComposioAuthConfigStored(true);
+  };
+
+  const saveXBearerToken = async () => {
+    const v = xBearerToken.trim();
+    if (!v) return;
+    // X Bearer Token lives in AppConfig (~/.idex/config.json) per the
+    // type comment — survives restarts, only readable by the local user.
+    // Storing it directly is consistent with the existing field design.
+    await patch({ xBearerToken: v });
+    setXBearerToken("");
   };
 
   const connectX = async () => {
@@ -271,6 +282,15 @@ export function Settings({
                   >
                     {connecting ? "Opening browser…" : "Connect X"}
                   </button>
+                  {(!composioStored || !composioAuthConfigStored) && !connecting && (
+                    <p className="mt-2 text-[12px] text-text-tertiary leading-snug">
+                      Save your Composio API key{" "}
+                      {!composioStored && !composioAuthConfigStored ? "and " : ""}
+                      {!composioAuthConfigStored ? "auth-config id " : ""}
+                      above to enable. Already pasted a bearer token below? You
+                      don&apos;t need this — that path pulls real X directly.
+                    </p>
+                  )}
                   {connectError && (
                     <div className="mt-2 text-[12px] text-error flex items-start gap-1.5">
                       <AlertCircle className="size-3.5 shrink-0 mt-0.5" />
@@ -278,6 +298,25 @@ export function Settings({
                     </div>
                   )}
                 </div>
+              </Section>
+
+              <Section icon={Twitter} title="X via Bearer Token (direct)">
+                <p className="text-[12px] text-text-secondary leading-relaxed mb-3 -mt-1">
+                  Simplest path: paste an X API v2 Bearer Token and the
+                  curator queries real X posts directly — no OAuth, no
+                  Composio. Create a Project + App at
+                  developer.x.com → Keys and Tokens → Bearer Token.
+                </p>
+                <KeyField
+                  stored={Boolean(config.xBearerToken)}
+                  placeholder="AAAAAAAAAAAAAAAA..."
+                  value={xBearerToken}
+                  onChange={setXBearerToken}
+                  onSave={saveXBearerToken}
+                  helpUrl="https://developer.x.com/en/portal/dashboard"
+                  helpLabel="Get an X API Bearer Token"
+                  label="X API v2 Bearer Token"
+                />
               </Section>
 
               <Section icon={Shield} title="Privacy">

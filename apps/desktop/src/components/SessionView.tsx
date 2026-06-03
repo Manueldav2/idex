@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 import { Terminal as XTerm } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
-import { WebglAddon } from "@xterm/addon-webgl";
+import { createXterm, attachRenderer, type RendererHandle } from "@/lib/xterm-setup";
 import type { SessionData } from "@/store/agent";
 import { useAgent } from "@/store/agent";
 import { useFeed } from "@/store/feed";
@@ -15,10 +15,15 @@ interface Props {
 
 /** Minimum cols we'll accept before reporting size to the PTY. Below this,
  * the container almost certainly hasn't laid out yet (display:none → block
- * transitions, font-loading, feed-state animations). Sending a too-small
- * cols/rows makes Claude Code rewrap to ~30 cols and the cockpit looks
- * shattered until the next genuine resize. */
-const SANE_COLS_FLOOR = 30;
+ * transitions, font-loading, feed-state animations) OR is reporting a
+ * stale measurement from a wake-from-sleep / external monitor swap.
+ *
+ * 30 was too generous — Claude Code's welcome banner is ~84 cols wide
+ * with the right-side Tips/Recent-activity panel. Anything below ~70
+ * makes Claude rewrap the right panel into a squashed column and the
+ * pig mascot renders at the wrong cell size. 72 is a safe floor that
+ * still allows narrow window configurations to function. */
+const SANE_COLS_FLOOR = 72;
 
 /**
  * One xterm terminal bound to one session. Mounted once per session, kept
@@ -29,6 +34,23 @@ export function SessionView({ data, active }: Props) {
   const containerRef = useRef<HTMLDivElement>(null);
   const xtermRef = useRef<XTerm | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
+  const rendererRef = useRef<RendererHandle | null>(null);
+  // The single lockstep resize function — defined in the mount effect,
+  // exposed via this ref so every other effect (tab switch, cockpit mode,
+  // wake-from-sleep, feed collapse) resizes through the SAME path. There
+  // is no other way to change the terminal size, which is what guarantees
+  // xterm's display and the PTY can never drift apart.
+  const applyFitRef = useRef<
+    (opts?: { force?: boolean; deferDuringGen?: boolean }) => boolean
+  >(() => false);
+  // Streaming guard. Resizing the terminal WHILE Claude is mid-response
+  // reflows the buffer under its cursor-up redraws, which doubles/ghosts
+  // its output (tables drawn twice, etc.). The core IDEX loop triggers
+  // this on every turn: submitting expands the feed, which shrinks the
+  // terminal, exactly as Claude starts streaming. So we DEFER layout-
+  // driven resizes while generating and flush them once the turn ends.
+  const isGeneratingRef = useRef(false);
+  const pendingFitRef = useRef(false);
   const lineBufferRef = useRef("");
   // Subscribe to feed state so we can refit the xterm when the feed
   // collapses — coming back from a full-screen feed leaves the cockpit
@@ -51,156 +73,149 @@ export function SessionView({ data, active }: Props) {
   useEffect(() => {
     if (!containerRef.current) return;
 
-    /*
-     * Verbatim VS Code terminal config — pulled from
-     * microsoft/vscode/src/vs/workbench/contrib/terminal/browser/xterm/xtermTerminal.ts
-     * and microsoft/vscode/src/vs/workbench/contrib/terminal/common/terminalConfiguration.ts.
-     * Cursor inherits this. Claude Code renders perfectly under it
-     * because every value here is what xterm.js's authors actually
-     * test against — and lineHeight: 1 makes cell math trivially
-     * exact (no fractional rounding artifacts).
-     */
-    const term = new XTerm({
-      fontFamily: "'IdexMono', Menlo, Monaco, 'Courier New', monospace",
-      fontSize: 12,
-      lineHeight: 1,
-      letterSpacing: 0,
-      fontWeight: "normal",
-      fontWeightBold: "bold",
-      minimumContrastRatio: 4.5,
-      drawBoldTextInBrightColors: false,
-      allowTransparency: false,
-      convertEol: false,
-      cursorBlink: true,
-      cursorStyle: "block",
-      cursorInactiveStyle: "outline",
+    // Perfect-fidelity xterm — every rendering decision lives in
+    // lib/xterm-setup so the agent terminal and the editor's shell can't
+    // drift. The only per-surface tweak is the background: the agent pane
+    // sits on --color-ink-0 (#1e1e1e) so the canvas merges into the cockpit
+    // chrome with no visible bezel.
+    const { term, fit } = createXterm({
       scrollback: 10000,
-      smoothScrollDuration: 0,
-      // customGlyphs lives on Terminal options in @xterm/addon-webgl v0.18
-      // (newer versions moved it to the addon constructor — VS Code is on
-      // the newer one). Effect is the same: box-drawing/Powerline/git
-      // glyphs are rasterised by xterm itself, cell-aligned.
-      customGlyphs: true,
-      theme: {
-        // Match --color-ink-0 so the terminal canvas merges seamlessly
-        // with the surrounding cockpit chrome — no visible bezel between
-        // app background and terminal cells.
-        background: "#1e1e1e",
-        foreground: "#EEF0F3",
-        cursor: "#3D7BFF",
-        cursorAccent: "#1e1e1e",
-        selectionBackground: "rgba(61,123,255,0.22)",
-        black: "#1e1e1e",
-        red: "#FF6B6B",
-        green: "#5EEAD4",
-        yellow: "#FBBF24",
-        blue: "#3D7BFF",
-        magenta: "#A78BFA",
-        cyan: "#22D3EE",
-        white: "#EEF0F3",
-        brightBlack: "#8A91A2",
-        brightWhite: "#FFFFFF",
-      },
+      theme: { background: "#1e1e1e", cursorAccent: "#1e1e1e", black: "#1e1e1e" },
     });
-    const fit = new FitAddon();
-    term.loadAddon(fit);
     term.open(containerRef.current);
 
-    // WebGL renderer — fast, accurate glyph rendering with proper sub-
-    // pixel positioning. Falls back to canvas silently if WebGL isn't
-    // available in this webview context.
-    try {
-      const webgl = new WebglAddon();
-      webgl.onContextLoss(() => webgl.dispose());
-      term.loadAddon(webgl);
-    } catch (e) {
-      console.warn("[idex] WebGL renderer unavailable, using canvas", e);
-    }
+    // Renderer: DOM by default — verified to render Claude's TUI (box,
+    // mascot, in-place spinner/table redraws) with zero ghosting once
+    // unicode11 fixed the width drift that was the real cause of the old
+    // doubling. GPU/WebGL is opt-in via config for very heavy output;
+    // clearAtlas() (a no-op on DOM) keeps it clean across resizes when on.
+    const renderer = attachRenderer(
+      term,
+      useSettings.getState().config.terminalGpuAcceleration,
+    );
 
     xtermRef.current = term;
     fitRef.current = fit;
-
-    // Resize PTY to match xterm dims
-    const reportResize = () => {
-      try {
-        const { cols, rows } = term;
-        void ipc().agent.resize({ sessionId, cols, rows });
-      } catch { /* ignore */ }
-    };
+    rendererRef.current = renderer;
 
     /*
-     * Robust fit. The naive approach — call fit.fit() once at mount —
-     * lands wrong dimensions in three real situations:
-     *   1. Container has 0 width because layout hasn't finalized yet
-     *      (React mounts inside an absolute-inset parent that's still
-     *      computing).
-     *   2. The measured font isn't loaded so cellWidth uses a fallback
-     *      font that's much wider than the eventual SF Mono / Menlo →
-     *      cols comes out tiny.
-     *   3. WKWebView (Tauri) sometimes reports clientWidth before the
-     *      WebGL canvas attaches, returning the pre-attach inset.
+     * THE lockstep resize. This is the single most important invariant in
+     * the whole terminal: xterm's rendered column/row count and the PTY's
+     * column/row count must ALWAYS be equal. When they drift, Claude Code
+     * (a full-screen TUI) keeps issuing absolute cursor-addressing redraws
+     * sized for the PTY's idea of the width while xterm paints them at a
+     * different width — so its live-updating tables stack on top of each
+     * other (the overlapping, ghosted output users kept reporting).
      *
-     * Anything below 30 cols is almost certainly garbage for an IDE
-     * terminal — Claude Code renders its welcome banner at whatever
-     * cols PTY reports at start, so a bad initial fit leaves the
-     * banner stuck wrapped at 10 chars even after we resize. This loop
-     * retries (up to ~1.5s) until cols climbs above the sanity floor.
+     * The previous code broke the invariant: it called fit.fit() (which
+     * mutates xterm immediately) and only THEN decided whether to tell the
+     * PTY, gated on a sanity floor. Any transient narrow measurement
+     * (layout not settled, font not loaded, wake-from-sleep, feed
+     * animation) resized xterm but withheld the PTY update — a permanent
+     * desync until the next clean resize.
+     *
+     * The fix: PROPOSE dimensions without touching xterm, validate them,
+     * and only when sane resize xterm AND the PTY together. A bogus
+     * measurement is a no-op, so the two never diverge. Returns true when
+     * a resize was actually applied.
      */
-    const safeFit = () => {
+    const applyFit = (opts?: { force?: boolean; deferDuringGen?: boolean }): boolean => {
+      // Layout-driven fits (feed expand/collapse, ResizeObserver) pass
+      // deferDuringGen. If Claude is streaming, stash the request and
+      // re-run it the instant the turn finishes — never reflow mid-stream.
+      if (opts?.deferDuringGen && isGeneratingRef.current) {
+        pendingFitRef.current = true;
+        return false;
+      }
+      let dims: { cols: number; rows: number } | undefined;
       try {
-        fit.fit();
-        const { cols, rows } = term;
-        return { cols, rows };
+        dims = fit.proposeDimensions();
       } catch {
-        return { cols: 0, rows: 0 };
+        return false;
+      }
+      if (
+        !dims ||
+        !Number.isFinite(dims.cols) ||
+        !Number.isFinite(dims.rows) ||
+        dims.cols < SANE_COLS_FLOOR ||
+        dims.rows < 1
+      ) {
+        // Container not laid out / measured against the wrong font / stale
+        // post-sleep size. Leave xterm and the PTY exactly as they are —
+        // still in agreement — and wait for a real measurement.
+        return false;
+      }
+      if (!opts?.force && dims.cols === term.cols && dims.rows === term.rows) {
+        return false; // already correct — don't churn the PTY (no spurious SIGWINCH)
+      }
+      try {
+        term.resize(dims.cols, dims.rows);
+        // New cell grid → drop the GPU glyph atlas so nothing from the old
+        // size bleeds through. This is also what clears a stale (black)
+        // atlas when the tab comes back from display:none, since every
+        // re-show routes through a force-fit. No-op on the DOM renderer.
+        renderer.clearAtlas();
+        // Same step, every time: the PTY now matches what's on screen, so
+        // Claude's SIGWINCH redraw lands on the exact cell grid xterm is
+        // painting.
+        void ipc().agent.resize({ sessionId, cols: dims.cols, rows: dims.rows });
+        return true;
+      } catch {
+        return false;
       }
     };
+    applyFitRef.current = applyFit;
+
+    // Initial fit: retry until the container has really laid out (font
+    // load, absolute-inset parent settling, WKWebView pre-attach inset can
+    // all delay a sane measurement). force=true so the very first sane
+    // measurement is pushed even if it happens to equal the spawn size.
     let fitAttempts = 0;
-    const tryFit = () => {
+    const tryInitialFit = () => {
       fitAttempts += 1;
-      const { cols, rows } = safeFit();
-      if (cols >= SANE_COLS_FLOOR) {
-        // Sane dims — push to PTY and refresh.
-        reportResize();
-        term.refresh(0, rows - 1);
+      if (applyFit({ force: true })) {
+        term.refresh(0, term.rows - 1);
         return;
       }
-      if (fitAttempts < 20) {
-        // Don't push the bogus narrow size to the PTY — that's what was
-        // freezing Claude's welcome banner at 10 cols. Retry instead.
-        window.setTimeout(tryFit, 75);
-      } else {
-        // Last-ditch: refresh whatever we have but still don't shrink
-        // the PTY. Better an unrendered terminal than a permanently
-        // narrow one.
-        term.refresh(0, term.rows - 1);
-      }
+      if (fitAttempts < 24) window.setTimeout(tryInitialFit, 75);
     };
+    requestAnimationFrame(tryInitialFit);
 
-    // Kick off fitting after the next paint so layout is settled. Then
-    // also refit once fonts have finished loading so cellWidth is
-    // measured against the final font.
-    requestAnimationFrame(() => tryFit());
-    const onFontsReady = async () => {
+    // Refit once webfonts finish loading — cellWidth measured against the
+    // fallback font yields a different col count than the final IdexMono.
+    void (async () => {
       try {
-        if (typeof document !== "undefined" && document.fonts?.ready) {
-          await document.fonts.ready;
-        }
+        await document.fonts?.ready;
       } catch { /* ignore */ }
       requestAnimationFrame(() => {
-        const { cols, rows } = safeFit();
-        if (cols >= SANE_COLS_FLOOR) {
-          term.refresh(0, rows - 1);
-          reportResize();
-        }
+        // Non-force: only resize (and emit a SIGWINCH) if the final font
+        // actually changed the column count. A redundant resize makes
+        // Claude redraw its input box and can briefly leave a stray line.
+        if (applyFit()) term.refresh(0, term.rows - 1);
+      });
+    })();
+
+    // Coalesced full repaint. After a burst of writes we re-render every
+    // visible cell from the buffer once per frame — cheap with the DOM
+    // renderer and a final safety net against any half-cleared cell from
+    // Claude's in-place redraws.
+    let repaintScheduled = false;
+    const scheduleRepaint = () => {
+      if (repaintScheduled) return;
+      repaintScheduled = true;
+      requestAnimationFrame(() => {
+        repaintScheduled = false;
+        try {
+          term.refresh(0, term.rows - 1);
+        } catch { /* ignore */ }
       });
     };
-    void onFontsReady();
 
     // Listen for output targeted to this session
     const offOutput = ipc().agent.onOutput((chunk) => {
       if (chunk.sessionId !== sessionId) return;
       term.write(chunk.raw);
+      scheduleRepaint();
 
       // Accumulate cleaned stdout to detect Claude Code's trust-folder prompt.
       // Cap the buffer so we don't grow unbounded over a long session.
@@ -289,16 +304,16 @@ export function SessionView({ data, active }: Props) {
       }
     });
 
+    // Debounced so the burst of resize events from feed slide-in/out and
+    // cockpit-mode transitions coalesces into one fit AFTER the layout
+    // settles — never a fit per intermediate animation frame (which is
+    // how resizes used to land mid-stream and tear Claude's output).
+    let resizeDebounce = 0;
     const ro = new ResizeObserver(() => {
-      // Same sanity gate as the initial fit: never tell the PTY to
-      // shrink to a bogus narrow size. The fit will be re-attempted
-      // when the next resize event fires with a real container width.
-      try {
-        fit.fit();
-        if (term.cols >= SANE_COLS_FLOOR) {
-          reportResize();
-        }
-      } catch { /* ignore */ }
+      window.clearTimeout(resizeDebounce);
+      // deferDuringGen: a resize that lands while Claude is streaming is
+      // exactly what doubled its output. Stash it, apply when the turn ends.
+      resizeDebounce = window.setTimeout(() => applyFit({ deferDuringGen: true }), 90);
     });
     ro.observe(containerRef.current);
 
@@ -310,8 +325,12 @@ export function SessionView({ data, active }: Props) {
       offOutput();
       onTermData.dispose();
       ro.disconnect();
+      window.clearTimeout(resizeDebounce);
+      renderer.dispose();
       term.dispose();
       xtermRef.current = null;
+      rendererRef.current = null;
+      applyFitRef.current = () => false;
     };
   }, [sessionId]); // only re-mount if session id changes (shouldn't happen)
 
@@ -340,14 +359,10 @@ export function SessionView({ data, active }: Props) {
       raf2 = requestAnimationFrame(() => {
         if (cancelled) return;
         const term = xtermRef.current;
-        const fit = fitRef.current;
-        if (!term || !fit) return;
-        try {
-          fit.fit();
-          if (term.cols >= SANE_COLS_FLOOR) {
-            void ipc().agent.resize({ sessionId, cols: term.cols, rows: term.rows });
-          }
-        } catch { /* ignore */ }
+        if (!term) return;
+        // Lockstep refit (xterm + PTY together) once the display:block tab
+        // has had a full paint to settle its width.
+        applyFitRef.current({ force: true });
         raf3 = requestAnimationFrame(() => {
           if (cancelled) return;
           try {
@@ -380,17 +395,87 @@ export function SessionView({ data, active }: Props) {
     const fit = fitRef.current;
     if (!term || !fit) return;
     // Two-phase refit: wait a tick for the display:block transition to
-    // settle (so clientWidth/Height are real), then fit + refresh.
+    // settle (so clientWidth/Height are real), then lockstep-fit + refresh.
     const id = window.setTimeout(() => {
+      applyFitRef.current({ force: true });
       try {
-        fit.fit();
         term.refresh(0, term.rows - 1);
-        const { cols, rows } = term;
-        void ipc().agent.resize({ sessionId, cols, rows });
       } catch { /* ignore */ }
     }, 60);
     return () => window.clearTimeout(id);
   }, [cockpitMode, active, sessionId]);
+
+  // Refit when the feed surface collapses back to peek. Coming back from a
+  // full-screen feed leaves the cockpit freshly sized; route it through
+  // the same lockstep path so the terminal re-measures without ever
+  // diverging from the PTY. Debounced via rAF so it lands after layout.
+  useEffect(() => {
+    if (!active) return;
+    const id = requestAnimationFrame(() => {
+      const term = xtermRef.current;
+      // deferDuringGen: the feed expands the instant you submit a prompt —
+      // i.e. right as Claude starts streaming. Deferring the refit here is
+      // the single biggest win against doubled output.
+      if (applyFitRef.current({ deferDuringGen: true }) && term) {
+        try {
+          term.refresh(0, term.rows - 1);
+        } catch { /* ignore */ }
+      }
+    });
+    return () => cancelAnimationFrame(id);
+  }, [feedState, active]);
+
+  // Track generation state and flush any resize we deferred during the
+  // stream. The moment Claude's turn ends, the terminal catches up to the
+  // real (post-feed-animation) size — cleanly, with nothing redrawing.
+  const sessionGenState = data.session.state;
+  useEffect(() => {
+    const gen = sessionGenState === "generating";
+    const was = isGeneratingRef.current;
+    isGeneratingRef.current = gen;
+    if (was && !gen && pendingFitRef.current) {
+      pendingFitRef.current = false;
+      const term = xtermRef.current;
+      if (applyFitRef.current({ force: true }) && term) {
+        try {
+          term.refresh(0, term.rows - 1);
+        } catch { /* ignore */ }
+      }
+    }
+  }, [sessionGenState]);
+
+  // Wake-from-sleep / window-foreground refit. When macOS sleeps the
+  // display, Tauri pauses our render loop but ResizeObserver can still
+  // fire on resume with stale dimensions. The result: Claude Code's
+  // welcome banner re-renders at a bogus narrow width (the squashed
+  // pig + collapsed Tips panel users sometimes see after leaving the
+  // app and coming back). On visibilitychange → visible we refit
+  // *before* allowing any size to be pushed to the PTY, and refresh
+  // the canvas to clear any half-drawn buffer state.
+  useEffect(() => {
+    if (!active) return;
+    const onVisibility = () => {
+      if (document.visibilityState !== "visible") return;
+      const term = xtermRef.current;
+      if (!term) return;
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          // force=true: a stale post-sleep measurement is rejected inside
+          // applyFit, so this only ever re-syncs to a real size.
+          applyFitRef.current({ force: true });
+          try {
+            term.refresh(0, term.rows - 1);
+          } catch { /* ignore */ }
+        });
+      });
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("focus", onVisibility);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("focus", onVisibility);
+    };
+  }, [active, sessionId]);
 
   // Show a clear overlay only when the PTY actually exited or the
   // adapter reported an error. NOT on "done" — that's just "agent
@@ -403,11 +488,22 @@ export function SessionView({ data, active }: Props) {
 
   return (
     <div className="relative h-full w-full" style={{ display: active ? "block" : "none" }}>
-      <div
-        ref={containerRef}
-        onClick={() => xtermRef.current?.focus()}
-        className={`h-full w-full px-3 pt-2 pb-1 overflow-hidden cursor-text ${isDead ? "opacity-30 pointer-events-none" : ""}`}
-      />
+      {/*
+        Centered max-width column. Claude Code v2.1+ caps its welcome
+        banner and most TUI output at ~110 cols, so a 350-col-wide xterm
+        on a 27" display leaves a vast dead canvas to the right. Capping
+        the terminal at 1100px keeps the agent surface feeling like a
+        focused IDE pane instead of a half-blank shell. xterm fits to
+        the constrained width, so the PTY only ever sees a reasonable
+        cols count and content centers cleanly on wide monitors.
+      */}
+      <div className="mx-auto h-full w-full max-w-[1100px]">
+        <div
+          ref={containerRef}
+          onClick={() => xtermRef.current?.focus()}
+          className={`h-full w-full px-3 pt-2 pb-1 overflow-hidden cursor-text ${isDead ? "opacity-30 pointer-events-none" : ""}`}
+        />
+      </div>
       {isDead && active && (
         <SessionEndedOverlay
           sessionId={sessionId}

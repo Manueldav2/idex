@@ -73,6 +73,9 @@ fn main() {
             agent::agent_kill,
             agent::agent_list,
             agent::agent_launch_external,
+            agent::agent_chat_send,
+            agent::agent_chat_cancel,
+            agent::agent_save_attachments,
             // search
             search::search_workspace,
             // scm

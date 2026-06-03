@@ -1,8 +1,24 @@
 import { create } from "zustand";
-import type { AgentId, AgentState, ContextEvent, Session } from "@idex/types";
+import type { AgentId, AgentState, ContextEvent, Session, SessionMode } from "@idex/types";
 import { ipc } from "@/lib/ipc";
 import { useFeed } from "./feed";
 import { useSettings } from "./settings";
+
+function agentDisplayName(agentId: AgentId): string {
+  switch (agentId) {
+    case "claude-code": return "Claude Code";
+    case "codex": return "Codex";
+    case "freebuff": return "Freebuff";
+    case "codebuff": return "Codebuff";
+    default: return "Agent";
+  }
+}
+
+function sessionLabel(agentId: AgentId, cwd: string): string {
+  const seg = cwd ? cwd.split("/").filter(Boolean).slice(-1)[0] ?? "" : "";
+  const name = agentDisplayName(agentId);
+  return seg ? `${name} · ${seg}` : name;
+}
 
 export interface SessionData {
   session: Session;
@@ -21,7 +37,7 @@ interface AgentStore {
   bindStreams: () => () => void;
 
   /** Create a new session + return its id. Also becomes the active session. */
-  createSession: (opts?: { agentId?: AgentId; cwd?: string }) => Promise<{ ok: boolean; error?: string; id?: string }>;
+  createSession: (opts?: { agentId?: AgentId; cwd?: string; mode?: SessionMode }) => Promise<{ ok: boolean; error?: string; id?: string }>;
   /** Switch active session. */
   setActive: (id: string) => void;
   /** Kill and remove a session. */
@@ -31,6 +47,9 @@ interface AgentStore {
   sendToActive: (text: string) => Promise<void>;
   /** Record a user_input event against a session. */
   pushUserEvent: (sessionId: string, text: string) => void;
+  /** Append any ContextEvent (used by the chat parser to feed the curator
+   *  agent text + the tools the agent actually invoked). */
+  pushEvent: (sessionId: string, evt: ContextEvent) => void;
 
   /** Clear the current globalError (user dismissed the banner). */
   clearGlobalError: () => void;
@@ -115,6 +134,38 @@ export const useAgent = create<AgentStore>((set, get) => ({
     // the main process decide (its default is $HOME, reasonable for
     // "I have no workspace open" first-launch).
     const cwd = opts.cwd ?? useSettings.getState().config.workspacePath ?? "";
+
+    // Chat (headless) sessions are purely logical — no PTY is spawned here.
+    // The `claude --print stream-json` process is started per turn by the
+    // chat store when the user sends a message. So we just register the
+    // session locally and make it active.
+    //
+    // The surface defaults to the user's `agentSurface` preference
+    // ("terminal" — the embedded xterm — out of the box), so ⌘T / new tabs
+    // bring the agent's real TUI back inline. An explicit opts.mode (e.g.
+    // the tab-strip toggle) always wins.
+    const mode: SessionMode =
+      opts.mode ?? useSettings.getState().config.agentSurface ?? "terminal";
+    if (mode === "chat") {
+      const id = crypto.randomUUID();
+      const session: Session = {
+        id,
+        agentId,
+        cwd,
+        label: sessionLabel(agentId, cwd),
+        state: "idle",
+        createdAt: Date.now(),
+        mode: "chat",
+      };
+      set((s) => ({
+        sessions: { ...s.sessions, [id]: { session, events: [], lastError: null } },
+        order: [...s.order, id],
+        activeId: id,
+        globalError: null,
+      }));
+      return { ok: true, id };
+    }
+
     const r = await ipc().agent.spawn({ agentId, cwd });
     if (!r.ok || !r.session) {
       // Surface the failure so Cockpit can render a proper banner instead
@@ -146,6 +197,9 @@ export const useAgent = create<AgentStore>((set, get) => ({
   },
 
   async closeSession(id) {
+    // Cancel an in-flight chat turn (no-op for terminal sessions) and kill
+    // any PTY (no-op for chat sessions). Both are safe to call either way.
+    try { await ipc().agent.chatCancel(id); } catch { /* ignore */ }
     await ipc().agent.kill(id);
     set((s) => {
       const { [id]: _removed, ...rest } = s.sessions;
@@ -181,7 +235,10 @@ export const useAgent = create<AgentStore>((set, get) => ({
   },
 
   pushUserEvent(sessionId, text) {
-    const evt: ContextEvent = { kind: "user_input", text, ts: Date.now() };
+    get().pushEvent(sessionId, { kind: "user_input", text, ts: Date.now() });
+  },
+
+  pushEvent(sessionId, evt) {
     set((s) => {
       const existing = s.sessions[sessionId];
       if (!existing) return s;

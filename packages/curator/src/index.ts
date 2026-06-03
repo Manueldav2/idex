@@ -41,3 +41,18 @@ export {
   goalContextString,
 } from "./goal.js";
 export type { SessionGoal, IntentFacet, DeriveGoalOptions } from "./goal.js";
+export {
+  emptyPreferences,
+  applyFeedback,
+  decayPreferences,
+  cardTopics,
+  isMuted,
+  topicWeight,
+  normalizeTopic,
+  MAX_WEIGHT,
+  PREF_VERSION,
+  DEFAULT_HALF_LIFE_MS,
+} from "./preferences.js";
+export type { TopicPreferences, FeedbackAction, FeedbackInput } from "./preferences.js";
+export { preferenceWeight, applyPreferences } from "./rank.js";
+export type { ApplyPreferencesOpts } from "./rank.js";

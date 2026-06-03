@@ -1,5 +1,7 @@
 import type { Card, ContextEvent } from "@idex/types";
 import type { CuratorInput, CuratorPlan } from "./types.js";
+import type { TopicPreferences } from "./preferences.js";
+import { applyPreferences } from "./rank.js";
 import { getStarterCards } from "./starter-feed.js";
 import { searchHackerNews } from "./hn.js";
 import { searchReddit } from "./reddit.js";
@@ -501,6 +503,13 @@ export interface CurateLiveOptions {
    * both `composioApiKey` and `composioConnectedAccountId` are set.
    */
   credentials?: CuratorCredentials;
+  /**
+   * The user's accumulated topic preferences (thumbs / more-less / mute,
+   * from preferences.ts). When provided, the final feed is personalised:
+   * muted topics are dropped and boosted topics float up. Absent = the
+   * feed is ranked purely by relevance/source/media (original behaviour).
+   */
+  preferences?: TopicPreferences;
 }
 
 /**
@@ -773,10 +782,18 @@ export async function curateLive(
 
   // Relevant live content on top; starter cards (curated dev backstop) fill
   // the tail. A shorter, on-topic feed beats a long off-topic one.
-  const combined = filterBrandCollisions([...hnCapped, ...fallback]).slice(0, limit);
+  const ranked = filterBrandCollisions([...hnCapped, ...fallback]);
+
+  // Personalisation pass: when we have the user's preferences, drop muted
+  // topics and re-rank by learned boosts BEFORE the final cap, so feedback
+  // can pull a boosted card into the visible window. Without preferences the
+  // behaviour is unchanged (relevance/source/media ranking, then cap).
+  const combined = opts.preferences
+    ? applyPreferences(ranked, opts.preferences, { limit })
+    : ranked.slice(0, limit);
 
   return {
     plan,
-    cards: combined.length > 0 ? combined : fallback,
+    cards: combined.length > 0 ? combined : fallback.slice(0, limit),
   };
 }
